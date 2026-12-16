@@ -1,4 +1,8 @@
-# VODKA
+# Mzz Engine
+
+Pour l’installation, les commandes autonomes et l’intégration à VI Mzz Launcher, consultez le [guide Mzz Engine](MZZ-ENGINE.md) et les [releases](https://github.com/MzzLabs/Mzz-Engine/releases). La documentation VODKA ci-dessous est conservée pour décrire la base amont.
+
+## VODKA
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
