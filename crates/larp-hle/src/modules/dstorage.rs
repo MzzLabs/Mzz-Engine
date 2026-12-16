@@ -526,6 +526,7 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    submitted_at: Instant,
     boost: bool,
 }
 
@@ -715,6 +716,20 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    // Keep shader and pipeline caches on their original path when qualifying
+    // DirectStorage on a different drive.
+    let dir = match std::env::var_os("MZZ_DSTORAGE_CACHE_DIR") {
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            if path.is_absolute() {
+                path
+            } else {
+                tracing::warn!("MZZ_DSTORAGE_CACHE_DIR must be absolute; using the normal DirectStorage cache");
+                dir
+            }
+        }
+        None => dir,
+    };
     store::open(dir);
 }
 
@@ -815,7 +830,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
             current = priority;
         }
         stats::started(job.queued);
+        let timing = streaming_trace().then(Instant::now);
         let result = execute(&job.request, job.into.as_ref());
+        let executed = timing.map(|_| Instant::now());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -832,6 +849,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
         if let Some(into) = job.into.take() {
             larp_gpu::mips::landed(into, result.is_ok());
         }
+        if let (Some(start), Some(executed)) = (timing, executed) {
+            report_slow_stream(&job, start, executed, &result);
+        }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
@@ -843,6 +863,42 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
             scheduler.finished.notify_all();
         }
     }
+}
+
+fn streaming_trace() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MZZ_STREAMING_TRACE").is_some_and(|v| v == "1"))
+}
+
+fn report_slow_stream(job: &Job, start: Instant, executed: Instant, result: &Result<Served, HRESULT>) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if job.submitted_at.elapsed() < Duration::from_millis(75) && result.is_ok() {
+        return;
+    }
+    let now = Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|at| now.duration_since(at) < Duration::from_millis(250)) {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let route = match result {
+        Ok(Served::Plain) => "plain",
+        Ok(Served::Decoded) => "decoded",
+        Ok(Served::Stored) => "decoded-cache",
+        Ok(Served::Failed) | Err(_) => "failed",
+    };
+    tracing::info!(
+        route,
+        lane = job.lane,
+        burst = job.burst,
+        queued_ms = start.duration_since(job.submitted_at).as_millis() as u64,
+        service_ms = executed.duration_since(start).as_millis() as u64,
+        post_service_ms = now.duration_since(executed).as_millis() as u64,
+        source_bytes = job.request.source_size,
+        output_bytes = job.request.destination_size,
+        "streaming: slow or failed request"
+    );
 }
 
 impl Lanes {
@@ -968,6 +1024,7 @@ impl Lanes {
             into,
             staging,
             queued: submitted.stamp,
+            submitted_at: submitted.at,
             boost: burst || waiting >= 8 || submitted.at.elapsed() >= Duration::from_millis(4),
         })
     }
