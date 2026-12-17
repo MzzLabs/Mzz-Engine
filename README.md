@@ -1,6 +1,26 @@
-# Mzz Engine 0.0.3
+# Mzz Engine 0.0.5 RC1
 
-Mzz Engine adapte un runtime Windows x64 à notre usage. Notre base de référence est **Larp More Better v0.6.3**, révision moteur `e605cbdbc8c0eeaef2b1f1047eb7ba71c81792c5`. Nous partons de sa traduction native des shaders et de son rendu D3D12 pour améliorer la fluidité, le chargement du monde et la fidélité visuelle sur les configurations que nous testons. [Projet et notes de version amont](https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.6.3)
+Mzz Engine adapte **Larp More Better 0.6.3** à Windows x64. Notre objectif est de rendre les trajets urbains plus réguliers et de préserver la disponibilité des textures, des interactions et des ombres. La 0.0.5 est une candidate de qualification. Les mesures en jeu restent à faire.
+
+[Protocole et reconstruction](mzz/TRIAL.md) · [Profil Series S](mzz/series-s-005.ini) · [Manifeste du renderer](mzz/VI%20Mzz%20Engine%20005.json) · [Projet amont](https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.6.3)
+
+## Comparer les versions
+
+| Version | Changement | Ce qui reste à vérifier |
+|---|---|---|
+| 0.0.3 | Binaire amont, intégration Mzz, règles locales d’ombres, gestion des profils et des caches | Témoin pour la conduite, les interactions et le rendu |
+| 0.0.4 | Expérience de chevauchement CPU/GPU, analyse des journaux et protocole A/B | Étape de recherche intégrée à la 0.0.5, sans publication intermédiaire |
+| 0.0.5 RC1 | Renderer recompilé, modification de l’ordonnanceur de stockage et collecte des intervalles de présentation | Impact sur les longues images, le chargement du monde et le coût de la collecte |
+
+## Ce qui change dans le moteur
+
+Dans [DirectStorage](crates/larp-hle/src/modules/dstorage.rs), le worker cherche en une passe la requête prioritaire et la meilleure alternative admissible lorsque la mémoire temporaire est occupée. Auparavant, une requête bloquée pouvait imposer un second parcours des files sous verrou. Le plafond de contournement, le premier transfert surdimensionné, l’ordre de chaque file et les règles de publication des statuts restent en place. Lorsqu’un transfert libère sa mémoire avant le dépôt d’un mip, le verrou est rendu avant le réveil des autres workers. La sélection conserve un candidat supplémentaire lors du premier parcours. Son coût doit aussi être mesuré en l’absence de saturation.
+
+Le [rapport de stockage](crates/larp-hle/src/modules/dstorage/stats.rs) relève les maxima de temps en file et de publication des statuts, la profondeur par file, les refus d’admission, les lectures terminées, servies par le cache ou en échec. Le [rapport de rendu](crates/larp-gpu/src/host.rs) conserve l’ordre des intervalles avant le tri des percentiles. Les données sont regroupées par fenêtre. Elles ne donnent pas directement le temps d’exécution GPU ou le délai entre la manette et l’écran.
+
+Le launcher 1.1.47 permet une qualification locale par session. [timeline.py](mzz/timeline.py) sépare les fenêtres sans génération et FSR ×2, écarte les transitions du bilan et signale les blocs incomplets. [trial.py](mzz/trial.py) vérifie le renderer et l’activation du mode de soumission pour les essais contrôlés.
+
+La référence conserve le traducteur, les neuf règles d’ombres et le cache-v06. Le fractionnement SENDPREP reste désactivé pour le premier essai. Les blocs d’ombre résiduels feront l’objet d’une comparaison distincte, shader par shader. Aucun gain de FPS ni disparition des défauts n’est revendiqué à ce stade.
 
 ## Ce que Mzz a livré dans la 0.0.3
 
@@ -16,16 +36,8 @@ Le paquet Stable utilise le renderer x64 officiel de Larp More Better 0.6.3, vé
 
 Les premières versions de Mzz ont servi à tester le streaming, l’ordonnancement des workers et la persistance des diagnostics sur une base VODKA. Elles restent dans l’historique. La 0.0.3 établit notre référence sur Larp More Better.
 
-## Prochaines améliorations
-
-- **Fluidité native et streaming.** Les mesures de la 0.0.3 montrent davantage de créations de textures et de temps de préparation CPU dans les passages chargés sous 20 FPS. La cause reste à isoler entre la création des ressources, leur transfert et les attentes GPU.
-- **Ordonnancement CPU et GPU.** La branche de travail 0.0.4 ajoute une analyse locale des journaux et un essai du chevauchement de la préparation CPU et de l’exécution GPU. Les tests hors jeu ont réussi. La comparaison en conduite reste à faire, avec la génération d’images désactivée et une densité de circulation et de PNJ identique. [Essai 0.0.4](https://github.com/MzzLabs/Mzz-Engine/pull/2)
-- **Fidélité visuelle et réactivité.** Nous voulons identifier les causes des blocs d’ombre résiduels et des retards de chargement ou d’interaction avant de modifier les shaders, les réglages graphiques ou les workers.
-
-Notre cible de qualification est un rendu d’au moins 20 FPS sans génération d’images sur les trajets chargés, avec des temps d’image réguliers et un monde qui se charge correctement. Les gains sont évalués à profil et parcours comparables.
-
 ## Installer ou reconstruire
 
-Le [guide du runtime](MZZ-ENGINE.md) décrit la reconstruction du paquet, la restauration des entrées de compilation et le lancement autonome. L’utilisateur fournit ses fichiers de jeu et conserve localement ses sauvegardes et ses caches.
+Pour la 0.0.5, suivre le [guide de qualification](mzz/TRIAL.md). Le [guide du runtime](MZZ-ENGINE.md) décrit la reconstruction du paquet, la restauration des entrées de compilation et le lancement autonome. L’utilisateur fournit ses fichiers de jeu et conserve localement ses sauvegardes et ses caches.
 
 Le projet conserve la licence GPL-3.0-or-later et les crédits des auteurs amont. [Licence](LICENSE) · [Composants tiers](packaging/frontier-launcher/THIRD-PARTY.txt) · [Documentation d’origine de Larp More Better](https://git.gtahub.st/larp-more-better/larp-more-better/src/tag/v0.6.3/README.md)
