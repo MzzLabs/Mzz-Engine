@@ -18858,6 +18858,12 @@ impl Meter {
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(mut times: Vec<u32>) {
+        // Original ordering, before the percentile sort. Format off the present path.
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let first = SEQUENCE.fetch_add(times.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        for (i, chunk) in times.chunks(64).enumerate() {
+            tracing::info!("mzz005 present first={} us={:?}", first + 64 * i as u64, chunk);
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();

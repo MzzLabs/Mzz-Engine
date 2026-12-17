@@ -7,7 +7,7 @@
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
 //! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! lightweight queue and completion counters only.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -47,24 +47,47 @@ pub(super) use off::*;
 mod off {
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted (nothing kept).
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
 
+    // Batch timestamps only. No path, request buffer or per-read log.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Stamp(Instant);
     impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp
-        }
+        pub(crate) fn now() -> Stamp { Stamp(Instant::now()) }
     }
+    static QUEUE: AtomicU64 = AtomicU64::new(0);
+    static STATUS: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+    static STORED: AtomicU64 = AtomicU64::new(0);
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    static DEPTH: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
         f()
     }
-    pub(crate) fn started(_: Stamp) {}
-    pub(crate) fn finished(_: &super::super::Request, _: Served) {}
-    pub(crate) fn status_written(_: Stamp) {}
-    pub(crate) fn depth(_: usize) {}
-    pub(crate) fn refused() {}
+    pub(crate) fn started(t: Stamp) {
+        QUEUE.fetch_max(t.0.elapsed().as_micros() as u64, Relaxed);
+    }
+    pub(crate) fn finished(_: &super::super::Request, result: Served) {
+        COUNT.fetch_add(1, Relaxed);
+        match result {
+            Served::Stored => { STORED.fetch_add(1, Relaxed); }
+            Served::Failed => { FAILED.fetch_add(1, Relaxed); }
+            _ => {}
+        }
+    }
+    pub(crate) fn status_written(t: Stamp) {
+        STATUS.fetch_max(t.0.elapsed().as_micros() as u64, Relaxed);
+    }
+    pub(crate) fn depth(n: usize) { DEPTH.fetch_max(n as u64, Relaxed); }
+    pub(crate) fn refused() { REFUSED.fetch_add(1, Relaxed); }
+    pub(crate) fn report() {
+        tracing::info!("mzz005 storage queue_max_us={} status_max_us={} lane_depth_max={} staging_refusals={} completed={} stored={} failed={}",
+            QUEUE.swap(0, Relaxed), STATUS.swap(0, Relaxed), DEPTH.swap(0, Relaxed),
+            REFUSED.swap(0, Relaxed), COUNT.swap(0, Relaxed), STORED.swap(0, Relaxed), FAILED.swap(0, Relaxed));
+    }
 }
 
 #[cfg(feature = "diagnostics")]

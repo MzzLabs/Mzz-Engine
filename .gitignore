@@ -45,3 +45,6 @@
 *.dll
 *.pdb
 __pycache__/
+/flight-*.txt
+/flight.csv
+/qualification-evidence/

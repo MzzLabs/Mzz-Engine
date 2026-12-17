@@ -39,6 +39,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 mod destinations;
 mod inflate_cache;
 mod stats;
+
+#[cfg(not(feature = "diagnostics"))]
+pub(super) fn mzz_report() { stats::report(); }
 mod store;
 
 use stats::{Phase, Served, Stamp};
@@ -829,7 +832,9 @@ fn work(scheduler: &'static Scheduler) {
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
             let mut lanes = scheduler.lock();
             lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
+            let wake = std::mem::take(&mut lanes.starved);
+            drop(lanes);
+            if wake {
                 scheduler.work.notify_all();
             }
         }
@@ -886,14 +891,22 @@ impl Lanes {
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
-            .lanes
-            .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
-            })
-            .min_by_key(|&(k, _, _, _)| k)?;
+        // Mzz 0.0.5: retain the best admissible head in the same pass.
+        // Compare only the historical key, preserving first-on-tie semantics.
+        let mut winner: Option<(_, _, _, _)> = None;
+        let mut eligible = None;
+        for (&id, lane) in &self.lanes {
+            let Some((seq, req, _, _)) = lane.reads.front() else { continue };
+            let rank = key(lane, *seq);
+            let bytes = staging_bytes(req);
+            if winner.is_none_or(|(best, ..)| rank < best) {
+                winner = Some((rank, id, *seq, bytes));
+            }
+            if staged != 0 && fits(bytes) && eligible.is_none_or(|(best, _)| rank < best) {
+                eligible = Some((rank, id));
+            }
+        }
+        let (_, winner_id, winner_seq, winner_staging) = winner?;
 
         let id = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
@@ -916,16 +929,7 @@ impl Lanes {
                 stats::refused();
                 return None;
             }
-            let Some(bypass_id) = self
-                .lanes
-                .iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
-                })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
-            else {
+            let Some((_, bypass_id)) = eligible else {
                 self.starved = true;
                 stats::refused();
                 return None;
@@ -1008,6 +1012,9 @@ impl Lanes {
             }
         }
         lane.flush();
+        #[cfg(not(feature = "diagnostics"))]
+        stats::depth(lane.reads.len());
+        #[cfg(feature = "diagnostics")]
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
@@ -2786,6 +2793,26 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn mzz005_admission_matches_reference_for_all_small_heads() {
+        for staged in 0..=4 {
+            for a in 1..=5 {
+                for b in 1..=5 {
+                    for c in 1..=5 {
+                        let mut lanes = test_lanes(4);
+                        lanes.staged = staged;
+                        for (id, size) in [(1, a), (2, b), (3, c)] {
+                            lanes.lanes.insert(id, Lane::new(0, 8));
+                            push_read(&mut lanes, id, size);
+                        }
+                        let expected = [a,b,c].iter().position(|&n| staged == 0 || staged + u64::from(n) <= 4);
+                        assert_eq!(lanes.start().map(|j| j.lane), expected.map(|n| n as u64 + 1));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
