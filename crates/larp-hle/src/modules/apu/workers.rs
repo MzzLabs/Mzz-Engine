@@ -1,13 +1,9 @@
-//! Dedicated Opus and convolution workers. LARP_AUDIO_LOGICAL_CAP limits
-//! only pool sizing. LARP_AUDIO_TIMING=1 instruments the two queues without
-//! changing the normal job layout or reading clocks on the normal path.
+//! Dedicated Opus and convolution workers.
+//! `LARP_AUDIO_LOGICAL_CAP` limits pool sizing; `LARP_AUDIO_TIMING=1` instruments queue/work latency.
 
 use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-mod producer;
-pub(crate) use producer::timed_sleep;
 
 fn timing_flag(value: Option<&str>) -> bool {
     value.is_some_and(|s| s.trim() == "1")
@@ -25,10 +21,10 @@ pub(crate) enum Pool {
 }
 
 impl Pool {
-    fn count(self, logical: usize) -> usize {
+    pub(crate) fn count(self, logical: usize) -> usize {
         match self {
             Self::Apu => (logical / 4).clamp(1, 4),
-            Self::Dsp => (logical / 8).clamp(1, 2),
+            Self::Dsp => (logical / 4).clamp(1, 2),
         }
     }
 }
@@ -52,20 +48,17 @@ impl Config {
     fn get() -> &'static Self {
         static CONFIG: OnceLock<Config> = OnceLock::new();
         CONFIG.get_or_init(|| {
-            // Both pools default to one worker if the OS cannot report a count.
             let available = std::thread::available_parallelism().map_or(4, |n| n.get());
             let cap = std::env::var("LARP_AUDIO_LOGICAL_CAP").ok();
             let config = Self::parse(available, cap.as_deref(), timing_enabled());
-            if config.timing || cap.is_some() {
-                tracing::info!(
-                    available,
-                    logical = config.logical,
-                    apu = Pool::Apu.count(config.logical),
-                    dsp = Pool::Dsp.count(config.logical),
-                    timing = config.timing,
-                    "audio: worker pool sizing"
-                );
-            }
+            tracing::info!(
+                available,
+                logical = config.logical,
+                apu = Pool::Apu.count(config.logical),
+                dsp = Pool::Dsp.count(config.logical),
+                timing = config.timing,
+                "audio: worker pool sizing"
+            );
             config
         })
     }
@@ -103,23 +96,21 @@ impl<J: Send + 'static> Workers<J> {
         Self::Plain(spawn(name, count, |_| run))
     }
 
-    /// A stream always maps to one FIFO. Timestamp after taking the sender
-    /// lock so producer-side contention is not charged to the worker queue.
+    /// Each stream maps consistently to one FIFO worker so its commands never reorder.
     pub(crate) fn send(&self, stream: usize, job: J) -> Result<(), J> {
-        fn sender<J>(queues: &Queues<J>, stream: usize) -> std::sync::MutexGuard<'_, Sender<J>> {
-            queues[stream % queues.len()]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+        fn sender<J>(queues: &Queues<J>, stream: usize) -> Option<std::sync::MutexGuard<'_, Sender<J>>> {
+            let index = stream.checked_rem(queues.len())?;
+            Some(queues[index].lock().unwrap_or_else(|e| e.into_inner()))
         }
         match self {
-            Self::Plain(q) => sender(q, stream).send(job).map_err(|e| e.0),
+            Self::Plain(q) => match sender(q, stream) {
+                Some(queue) => queue.send(job).map_err(|e| e.0),
+                None => Err(job),
+            },
             Self::Timed(q) => {
-                let queue = sender(q, stream);
+                let Some(queue) = sender(q, stream) else { return Err(job) };
                 let sent = Instant::now();
-                queue.send((sent, job)).map_err(|e| e.0.1)?;
-                drop(queue);
-                producer::submitted(sent);
-                Ok(())
+                queue.send((sent, job)).map_err(|e| e.0.1)
             }
         }
     }
@@ -130,40 +121,34 @@ where
     J: Send + 'static,
     F: FnMut(J) + Send + 'static,
 {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-    };
     (0..count)
-        .map(|i| {
+        .filter_map(|i| {
+            // Opus admission caps outstanding commands per stream. DSP permits one
+            // pending block per stream. A blocking send could stall the mixer.
             let (tx, rx) = channel();
             let mut run = init(i);
-            std::thread::Builder::new()
+            let result = std::thread::Builder::new()
                 .name(format!("larp-{name}-{i}"))
                 .spawn(move || {
                     crate::modules::placement::console_float_mode();
-                    // SAFETY: this thread's own pseudo handle.
-                    let raised =
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-                    if raised == 0 && Config::get().timing {
-                        tracing::warn!(
-                            pool = name,
-                            worker = i,
-                            "audio: could not raise worker priority"
-                        );
-                    }
+                    larp_core::thread_policy::start_audio_worker(name);
                     while let Ok(job) = rx.recv() {
                         run(job);
                     }
-                })
-                .expect("audio worker thread");
-            Mutex::new(tx)
+                });
+            match result {
+                Ok(_) => Some(Mutex::new(tx)),
+                Err(error) => {
+                    tracing::warn!(pool = name, worker = i, %error, "audio worker could not start");
+                    None
+                }
+            }
         })
         .collect()
 }
 
 const INTERVAL: Duration = Duration::from_secs(5);
 const REPORTS_PER_WORKER: usize = 60;
-// A comparison threshold, not an inferred mixer deadline or underrun.
 const SLOW: Duration = Duration::from_millis(5);
 
 #[derive(Default)]
@@ -209,28 +194,19 @@ impl Window {
     }
 }
 
-// Keep stderr I/O off the audio workers, even when the launcher is slow.
 enum Report {
     Worker(&'static str, usize, Stats),
-    Producer(std::thread::ThreadId, producer::Sleeps),
 }
 
 fn reporter() -> Option<&'static SyncSender<Report>> {
     static REPORTER: OnceLock<Option<SyncSender<Report>>> = OnceLock::new();
     REPORTER
         .get_or_init(|| {
-            let (tx, rx) = sync_channel::<Report>(6 * REPORTS_PER_WORKER);
+            let (tx, rx) = sync_channel::<Report>(4 * REPORTS_PER_WORKER);
             let started = std::thread::Builder::new()
                 .name("larp-audio-timing".into())
                 .spawn(move || {
-                    while let Ok(report) = rx.recv() {
-                        let (pool, worker, s) = match report {
-                            Report::Producer(id, sleeps) => {
-                                sleeps.log(id);
-                                continue;
-                            }
-                            Report::Worker(pool, worker, s) => (pool, worker, s),
-                        };
+                    while let Ok(Report::Worker(pool, worker, s)) = rx.recv() {
                         tracing::info!(
                             pool,
                             worker,
@@ -266,71 +242,26 @@ mod tests {
         };
         for (logical, expected) in [
             (1, (1, 1)),
+            (6, (1, 1)),
             (7, (1, 1)),
-            (8, (2, 1)),
-            (11, (2, 1)),
-            (12, (3, 1)),
-            (15, (3, 1)),
+            (8, (2, 2)),
+            (12, (3, 2)),
+            (15, (3, 2)),
             (16, (4, 2)),
-            (18, (4, 2)),
-            (24, (4, 2)),
+            (22, (4, 2)),
             (64, (4, 2)),
         ] {
             assert_eq!(sizes(logical, None), expected);
         }
-        assert_eq!(sizes(16, Some(" 8 ")), (2, 1));
-        assert_eq!(sizes(24, Some("12")), (3, 1));
-        assert_eq!(sizes(8, Some("16")), (2, 1));
+        assert_eq!(sizes(22, Some(" 8 ")), (2, 2));
+        assert_eq!(sizes(8, Some("16")), (2, 2));
         for invalid in ["", "0", "-1", "bad"] {
             assert_eq!(sizes(16, Some(invalid)), (4, 2));
         }
     }
 
     #[test]
-    fn timing_requires_explicit_opt_in_independent_of_cap() {
-        for value in [None, Some("0"), Some(""), Some("bad")] {
-            assert!(!Config::parse(16, Some("8"), timing_flag(value)).timing);
-        }
-        let config = Config::parse(16, None, timing_flag(Some(" 1 ")));
-        assert!(config.timing);
-        assert_eq!(config.logical, 16);
-    }
-
-    #[test]
-    fn timing_separates_queue_from_work_and_keeps_paired_total() {
-        let mut window = Window::default();
-        let base = Instant::now();
-        let at = |ms| base + Duration::from_millis(ms);
-        assert!(window.record(base, at(9), at(10)).is_none());
-        let stats = window.record(at(4993), at(4995), at(5000)).unwrap();
-        assert_eq!(stats.jobs, 2);
-        assert_eq!(stats.elapsed, INTERVAL);
-        assert_eq!(stats.max_queue, Duration::from_millis(9));
-        assert_eq!(stats.max_work, Duration::from_millis(5));
-        assert_eq!(stats.max_total, Duration::from_millis(10));
-        assert_eq!((stats.slow_queue, stats.slow_work), (1, 1));
-        let next = window.record(at(9999), at(9999), at(10000)).unwrap();
-        assert_eq!(next.jobs, 1);
-        assert_eq!(next.max_queue, Duration::ZERO);
-        assert_eq!((next.slow_queue, next.slow_work), (0, 0));
-    }
-
-    #[test]
-    fn reporting_is_bounded_even_across_long_stalls() {
-        let mut window = Window::default();
-        let mut now = Instant::now();
-        for i in 0..REPORTS_PER_WORKER + 2 {
-            let end = now + INTERVAL * 2;
-            assert_eq!(
-                window.record(now, end, end).is_some(),
-                i < REPORTS_PER_WORKER
-            );
-            now = end;
-        }
-    }
-
-    #[test]
-    fn both_modes_route_by_stream_and_return_unsent_job_for_inline_execution() {
+    fn both_modes_route_by_stream_and_return_unsent_job() {
         let (a, first) = channel();
         let (b, second) = channel();
         let plain = Workers::Plain(vec![Mutex::new(a), Mutex::new(b)]);

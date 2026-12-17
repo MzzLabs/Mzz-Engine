@@ -1,32 +1,33 @@
-# Mzz Engine pour Windows
+# Stable MZZ 0.0.3
 
-Ce paquet reprend le renderer Mzz Engine 0.0.2, build `mzz-0.0.2-native-general`, basé sur VODKA 0.7.5. Le binaire de distribution `Mzz Engine.exe` conserve les octets du renderer Windows qualifié. Les fichiers du titre viennent de votre propre installation compatible.
+Integration of [Larp More Better 0.6.3](https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.6.3), revision e605cbdbc8c0eeaef2b1f1047eb7ba71c81792c5. Upstream retains its authorship and license. The previous VODKA line remains in Git history. Mzz uses the original universal x64 renderer and adds a launcher contract, a scoped shadow override and two reference profiles. See LICENSE and the vendor notices for individual components.
 
-## Mise en route autonome
+## Reproduce the local package
 
-1. Extrayez le ZIP dans un dossier accessible en écriture. Dans PowerShell, exécutez `.\scripts\get-runtimes.ps1 -Components D3D12,SDL3`. Ajoutez `DLSS` ou `FSR` si votre installation utilise ces fonctions. Le script amont télécharge les composants auprès de leurs distributeurs et vérifie leurs empreintes.
-2. Exécutez `.\Mzz Engine.exe --help` pour voir les commandes. Dans PowerShell, utilisez l’opérateur `&` car le nom contient un espace.
+Use Python 3.10+ and the original universal ZIP. For split downloads concatenate .001, .002 and .003 in order as raw bytes. The packaging script pins both upstream archives by SHA-256, checks the renderer, DLLs and override and refuses an existing output file.
 
-```powershell
-$game = 'D:\Jeux\Mon installation\game_scarlett_master.exe'
-& '.\Mzz Engine.exe' inspect $game
-& '.\Mzz Engine.exe' run $game --console series-s
-& '.\Mzz Engine.exe' run $game --console series-s --execute
-```
+    python mzz/package.py pack larp-more-better-v0.6.3-universal.zip Stable003.zip
 
-La commande sans `--execute` prépare et vérifie les imports. Celle avec `--execute` démarre le titre. F10 ouvre les réglages natifs. La génération d’images est désactivée par défaut. Les dossiers `data` et `cache` peuvent être configurés via `LARP_DATA_DIR` et `LARP_CACHE_DIR`. Le jeu, les sauvegardes et les caches se trouvent hors du paquet.
+Import the result with [VI Mzz Launcher](https://github.com/MzzLabs/VI-Mzz). The manifest selects bin/larp.exe and a verified renderer copy. Keep the vendor directory layout. No game, caches, personal configuration or saves are supplied. Do not mix DLLs across versions.
 
-## Avec VI Mzz Launcher
+For a separate source build, download the [source archive](https://git.gtahub.st/larp-more-better/larp-more-better/archive/v0.6.3.zip). Restore the omitted compiled inputs and fonts before running Cargo.
 
-Dans Runtimes, installez un paquet contenant le renderer et son manifeste, puis sélectionnez le dossier du jeu et un profil. Le launcher transmet la configuration, les chemins de données et de cache et les arguments au renderer. Le chemin du processus peut être adapté par le launcher pour l’association NVIDIA, avec contrôle d’empreinte.
+    python mzz/package.py restore larp-more-better-v0.6.3-source.zip
+    cargo +1.98.1 check --locked -p larp
+    cargo +1.98.1 build --release --locked -p larp
 
-## Sources et compilation
+A local build has its own identity. Do not assign the vendor checksum to it.
 
-Les sources correspondantes sont attachées à la release, avec les instructions et les licences d’origine. Installez Rust selon `rust-toolchain.toml`, les outils Visual Studio C++ x64, le SDK Windows et DXC. Le [README amont](README.md) détaille les composants et les commandes de diagnostic.
+## Standalone PowerShell example
 
-```powershell
-$env:VODKA_BUILD_ID = 'mzz-0.0.2-native-general'
-cargo build --release --locked -p larp --bin vodka
-```
+From a fresh extracted package, supply the title directory in $game. Use a separate data directory for testing. Run only one session at a time.
 
-L’artefact Cargo est `target/release/vodka.exe`. Le nom de distribution est appliqué après compilation. Le moteur, les bibliothèques tierces et leurs crédits sont documentés dans le fichier de licence et dans le README amont.
+    $env:LARP_DATA_DIR = Join-Path $PWD 'test-data'
+    $env:LARP_CACHE_DIR = Join-Path $PWD 'cache-v06'
+    $env:LARP_DLSS_PATH = Join-Path $PWD 'bin\dlss'
+    $env:LARP_FSR_PATH = Join-Path $PWD 'bin\fsr'
+    $env:LARP_DLSS_PRESET = 'K'
+    $env:LARP_PRELOAD_THREADS = '6'
+    & '.\bin\larp.exe' run $game --execute --console series-s
+
+The mzz INIs are references for native settings.ini in a fresh 7952987A data folder. Never overwrite live settings or saves. The baseline uses DLSS Balanced with FG off. The comparison changes only FSR frame generation to 2x. The nine local shadow overrides select Default wave mode for specific shaders. Residual artifacts and dense traffic stalls remain under investigation. No minimum FPS is guaranteed.
