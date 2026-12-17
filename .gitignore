@@ -45,3 +45,6 @@
 *.dll
 *.pdb
 __pycache__/
+
+flight-baseline-*.txt
+flight-split-*.txt
