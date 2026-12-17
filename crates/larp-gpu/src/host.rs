@@ -21165,20 +21165,15 @@ impl Host {
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
+            let borderless = matches!(display_mode.as_str(),
+                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive");
+            let requested_monitor = std::env::var("LARP_MONITOR").unwrap_or_default();
+            if borderless || !requested_monitor.trim().is_empty() {
+                if let Err(error) = PostMessageW(
+                    Some(hwnd), WM_APP_STARTUP_DISPLAY, WPARAM(usize::from(borderless)), LPARAM(0),
+                ) {
+                    tracing::warn!(%error, "window: failed to queue startup display placement");
                 }
-                _ => {}
             }
             let copy = self.new_list()?;
             copy.close();
@@ -22264,6 +22259,7 @@ extern "system" fn window_proc(
 /// generation (made for the picture's size) is told anything.
 /// Private message posted from the render thread to switch `hwnd` to
 /// borderless fullscreen safely on its own Win32 message-loop thread.
+const WM_APP_STARTUP_DISPLAY: u32 = 0x8000 + 0x4E;
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 
 /// What the layer does after Alt+Enter switched the shown window, given
@@ -22301,15 +22297,24 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_APP_STARTUP_DISPLAY {
+        let hwnd = HWND(hwnd);
+        let target = crate::monitor::place_window(hwnd);
+        if wparam != 0 && WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            switch_borderless(hwnd, target);
+        }
+        crate::monitor::log_window_monitor(hwnd);
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
+            switch_borderless(HWND(hwnd), None);
         }
         return true;
     }
     if message == WM_APP_WINDOWED {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            switch_borderless(HWND(hwnd));
+            switch_borderless(HWND(hwnd), None);
         }
         return true;
     }
@@ -22357,7 +22362,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         // On the window's own thread and synchronous: the style and place
         // are changed and `WINDOWED` updated before it returns (only the
         // menu's and the start's switches are posted, as `WM_APP_*`).
-        switch_borderless(HWND(hwnd));
+        switch_borderless(HWND(hwnd), None);
         report_key_switch(ON_ALT_ENTER.get());
     }
     true
@@ -22415,7 +22420,7 @@ impl Borderless {
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
-fn switch_borderless(hwnd: HWND) {
+fn switch_borderless(hwnd: HWND, target: Option<windows::Win32::Graphics::Gdi::HMONITOR>) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -22437,8 +22442,9 @@ fn switch_borderless(hwnd: HWND) {
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let display = target.unwrap_or_else(|| MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
         if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+            || !GetMonitorInfoW(display, &mut monitor).as_bool()
         {
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
