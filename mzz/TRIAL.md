@@ -1,6 +1,6 @@
 # 0.0.5 | Qualification par session
 
-La 0.0.3 reste le témoin. La 0.0.4 a servi à préparer l’essai de fractionnement. La 0.0.5 RC1 incorpore ces outils et reconstruit le moteur. L’archive de mise à niveau exige la base 0.0.3 et ses DLL intactes. L’exécutable vise les CPU Windows x64 compatibles x86-64-v3.
+La 0.0.3 reste le témoin. La 0.0.4 a servi à préparer l’essai de fractionnement. La 0.0.5 incorpore ces outils et reconstruit le moteur. L’archive de mise à niveau exige la base 0.0.3 et ses DLL intactes. L’exécutable vise les CPU Windows x64 compatibles x86-64-v3.
 
 ## Construire
 
@@ -13,7 +13,7 @@ Restaurer les entrées comme indiqué dans MZZ-ENGINE.md. Depuis PowerShell, ave
     python -m unittest discover -s mzz -p "test_*.py"
     python mzz/package005.py target/release/larp.exe Mzz-local.zip
 
-Le manifeste historique VI Mzz Engine.json sert toujours à reconstruire la 0.0.3. La 0.0.5 utilise VI Mzz Engine 005.json. L’option --reference du générateur refuse un binaire différent de celui de la RC1. Pour tester hors launcher, extraire le paquet de base dans un répertoire neuf puis y superposer le ZIP incrémental. Suivre le guide de lancement autonome avec données et cache de test distincts. Pour une installation gérée, le launcher doit aussi enregistrer la copie vérifiée du renderer et son nouveau SHA. Ne jamais remplacer uniquement l’exécutable d’une installation gérée.
+Le manifeste historique VI Mzz Engine.json sert toujours à reconstruire la 0.0.3. La 0.0.5 utilise VI Mzz Engine 005.json. L’option --reference du générateur refuse un binaire différent de celui de la release référencée. Pour tester hors launcher, extraire le paquet de base dans un répertoire neuf puis y superposer le ZIP incrémental. Suivre le guide de lancement autonome avec données et cache de test distincts. Pour une installation gérée, le launcher doit aussi enregistrer la copie vérifiée du renderer et son nouveau SHA. Ne jamais remplacer uniquement l’exécutable d’une installation gérée.
 
 ## Vérifier l’écran
 
