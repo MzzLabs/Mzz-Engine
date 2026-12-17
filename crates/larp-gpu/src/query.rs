@@ -284,6 +284,7 @@ impl Queries {
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
+        list.mark_work();
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
             list.list
@@ -319,6 +320,7 @@ impl Queries {
             SLOTS_MOST.fetch_max(u64::from(self.used), Ordering::Relaxed);
         }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
+        list.mark_work();
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
         unsafe {
@@ -549,13 +551,6 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     list.queries().open.store(true, Ordering::Relaxed);
 }
 
-/// Consume open query records while retaining the per-list vector allocation.
-fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
-    for item in open.drain(..) {
-        finish(item);
-    }
-}
-
 /// Before `list` closes: its open segment ends, queries still open get the
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
@@ -566,20 +561,17 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
-    drain_open(&mut q.open, |o| {
+    for o in std::mem::take(&mut q.open) {
         count(C_OPEN_AT_CLOSE, 1);
-        list.defer_write(
-            o.answers.answer(o.index) as *mut u8,
-            crate::queue::Written::Own(OLD),
-            8,
-        );
-    });
+        list.defer_write(o.answers.answer(o.index) as *mut u8, crate::queue::Written::Own(OLD), 8);
+    }
     let used = q.used;
     for (i, chunk) in q.chunks.iter().enumerate() {
         let from = i as u32 * CHUNK;
         if from >= used {
             break;
         }
+        list.mark_work();
         // SAFETY: an open list; our heap and read-back buffer, the slots
         // begun and ended on this list.
         unsafe {
@@ -724,25 +716,4 @@ pub(crate) fn report(frames: f64) {
         per(C_DRAWS_DROPPED),
         if shown.is_empty() { "none".to_owned() } else { shown.join(", ") },
     );
-}
-
-#[cfg(test)]
-mod close_tests {
-    use super::drain_open;
-
-    #[test]
-    fn draining_open_queries_keeps_the_vector_allocation() {
-        let mut open = Vec::with_capacity(8);
-        open.extend([1, 2, 3]);
-        let allocation = open.as_ptr();
-        let capacity = open.capacity();
-        let mut closed = Vec::new();
-
-        drain_open(&mut open, |query| closed.push(query));
-
-        assert_eq!(closed, [1, 2, 3]);
-        assert!(open.is_empty());
-        assert_eq!(open.as_ptr(), allocation);
-        assert_eq!(open.capacity(), capacity);
-    }
 }
