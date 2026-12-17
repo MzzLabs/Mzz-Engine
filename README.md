@@ -1,8 +1,12 @@
-# Mzz Engine 0.0.5 RC1
+# Mzz Engine 0.0.5 RC2
 
 Mzz Engine adapte **Larp More Better 0.6.3** à Windows x64. Notre objectif est de rendre les trajets urbains plus réguliers et de préserver la disponibilité des textures, des interactions et des ombres. La 0.0.5 est une candidate de qualification. Les mesures en jeu restent à faire.
 
 [Protocole et reconstruction](mzz/TRIAL.md) · [Profil Series S](mzz/series-s-005.ini) · [Manifeste du renderer](mzz/VI%20Mzz%20Engine%20005.json) · [Projet amont](https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.6.3)
+
+## Correctif d’écran RC2
+
+La sélection d’écran du launcher est appliquée par le runtime au démarrage. La fenêtre est placée avant le passage en plein écran sans bordure. Le journal indique le périphérique Windows effectivement occupé. Si l’écran demandé est déconnecté, le runtime sélectionne l’écran principal. Le même profil Stable et le cache-v06 restent utilisables.
 
 ## Comparer les versions
 

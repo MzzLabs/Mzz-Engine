@@ -15,6 +15,10 @@ Restaurer les entrées comme indiqué dans MZZ-ENGINE.md. Depuis PowerShell, ave
 
 Le manifeste historique VI Mzz Engine.json sert toujours à reconstruire la 0.0.3. La 0.0.5 utilise VI Mzz Engine 005.json. L’option --reference du générateur refuse un binaire différent de celui de la RC1. Pour tester hors launcher, extraire le paquet de base dans un répertoire neuf puis y superposer le ZIP incrémental. Suivre le guide de lancement autonome avec données et cache de test distincts. Pour une installation gérée, le launcher doit aussi enregistrer la copie vérifiée du renderer et son nouveau SHA. Ne jamais remplacer uniquement l’exécutable d’une installation gérée.
 
+## Vérifier l’écran
+
+Dans Paramètres → Affichage, sélectionner l’écran, puis démarrer le jeu. Le runtime applique ce choix à l’ouverture de sa fenêtre. La ligne `monitor: effective game window display` de `renderer.log` donne l’écran effectivement utilisé. Le launcher consigne aussi l’écran demandé dans `launch-settings.json`.
+
 ## Premier essai
 
 Launcher 1.1.47 et runtime Larp natif. Le fichier qualification-mode.txt à la racine des données du launcher contient baseline ou split. Le supprimer hors session termine la collecte renforcée. Les journaux ordinaires du moteur conservent les compteurs. Le mode baseline garde SENDPREP inactif. Le mode split ne change que le fractionnement des listes admissibles. L’essai split exige un retard de soumission mesurable et une confirmation du nombre de listes réellement fractionnées. Ne pas changer les ombres, la population, le pilote ou les caches pendant cette comparaison.
