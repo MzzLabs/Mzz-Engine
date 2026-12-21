@@ -3544,6 +3544,21 @@ fn in_play_worker_cap(configured: Option<&str>) -> Option<usize> {
 const IN_PLAY_WORKERS: usize = 2;
 
 /// [`in_play_worker_cap`], read once.
+// Mzz Lite: reserve the second slot for demand work during actual gameplay
+// on 6C/12T systems. Keep the upstream bulk and loading-screen throughput.
+fn mzz_caps(caps: (usize, usize), active: bool, logical: usize, manual: bool) -> (usize, usize) {
+    if active && logical == 12 && !manual && caps == (2, 2) { (1, 2) } else { caps }
+}
+
+#[test]
+fn mzz_preserves_demand_and_overrides() {
+    assert_eq!(mzz_caps((2, 2), true, 12, false), (1, 2));
+    assert_eq!(mzz_caps((2, 2), false, 12, false), (2, 2));
+    assert_eq!(mzz_caps((2, 2), true, 16, false), (2, 2));
+    assert_eq!(mzz_caps((2, 2), true, 12, true), (2, 2));
+    assert_eq!(mzz_caps((1, 1), true, 12, false), (1, 1));
+}
+
 fn in_play_cap() -> Option<usize> {
     static CAP: OnceLock<Option<usize>> = OnceLock::new();
     *CAP.get_or_init(|| {
@@ -3711,6 +3726,13 @@ fn next<'a>(
     let drawn_floor = drawn_preload_floor();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let world_caps = (in_world_worker_cap(), in_world_requested_cap());
+    let logical = std::thread::available_parallelism().map_or(0, |n| n.get());
+    let manual = ["LARP_IN_PLAY_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "MZZ_STOCK_PSO"]
+        .iter().any(|key| std::env::var_os(key).is_some());
+    let play_caps = mzz_caps(capped_for_play(world_caps, in_play_cap(), true), true, logical, manual);
+    if worker == 0 {
+        tracing::info!(logical, ?play_caps, manual, "Mzz tequila v0.5.1 Lite 1 gameplay pipeline limits");
+    }
     loop {
         if queue.retire_worker(worker, plan, startup_active()) {
             return None;
@@ -3731,7 +3753,7 @@ fn next<'a>(
                 work.signal().notify_all();
             }
         }
-        let (cap, req_cap) = capped_for_play(world_caps, in_play_cap(), capped);
+        let (cap, req_cap) = if capped { play_caps } else { world_caps };
         let mut headroom = None;
         let mut sample = || *headroom.get_or_insert_with(avail_memory_headroom);
         if bulk && queue.pause_for_memory(worker, &mut sample) {
