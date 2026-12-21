@@ -14,6 +14,8 @@
 //! image before placing an entry hook at `0x144e4e010`. When a push would take
 //! live bytes past `0xff00`, the oldest live records are killed down to `0x8000`
 //! via the title's own kill (`0x144e4e790`) and compacted (`0x145296600`).
+//!
+//! Adapted from larp-more-better v0.6.3 (`af6892c`, GPL-3.0-or-later).
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};

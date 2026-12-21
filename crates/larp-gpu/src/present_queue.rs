@@ -1,12 +1,16 @@
 //! Dedicated `DIRECT` queue for native swap chains. Defaults on for native
 //! frame generation, Frame Warp, and GPUs with less than 10 GiB of dedicated
-//! VRAM. `LARP_PRESENT_QUEUE=0` disables it and `1` or `fallback` enables it.
-//! Ported from AMER v5.2.5 (`43caa0d`) and extended for UAV-capable
-//! Reflex 2 Frame Warp swap chains (`framewarp.rs`).
+//! VRAM; off for native presents without frame generation on a large card
+//! (native 4K), so that path pays no `staging -> backbuffer` copy.
+//! `LARP_PRESENT_QUEUE=0` disables it and `1` or `fallback` enables it.
+//!
+//! Ported from `larp-more-better v0.6.3` (GPL-3.0-or-later), itself from
+//! AMER v5.2.5 (`43caa0d`) and extended for UAV-capable Reflex 2 Frame Warp
+//! swap chains (`framewarp.rs`).
 //!
 //! A present runs on the queue its swap chain was made on, behind every list
 //! submitted to that queue before it. On the title's `GRAPHICS` queue, native
-//! `dlssfg` / `mvfg` / `fsr` and `framewarp` presents otherwise queue behind
+//! `dlssfg` / `fsrfg` and `framewarp` presents otherwise queue behind
 //! 5,500+ draws of the next title frame (AMER #173). On a dedicated high-priority
 //! `DIRECT` `PresentQueue`, each frame-gen + Frame Warp UAV compute + `Present()`
 //! waits ONLY on the FG evaluation fence, never behind subsequent title draws.
@@ -17,6 +21,19 @@
 //! `host::Presenter` and `dlssfg::Presenting`) rather than a process-global
 //! singleton, so recreating a swap chain on a proxy backend never leaks a stale
 //! dedicated queue.
+//!
+//! Use, per present (the `crate::host` / `crate::dlssfg` glue):
+//! 1. [`create`] (or [`create_for`]) when the swap chain is made; make the
+//!    swap chain on [`PresentQueue::queue`] when it returns `Some`.
+//! 2. Plain present: [`PresentQueue::before_copy`] on `GRAPHICS` before
+//!    writing [`PresentQueue::staging`]; then [`PresentQueue::present`],
+//!    [`Present::copy_to_back`], `IDXGISwapChain::Present`,
+//!    [`Present::presented`].
+//! 3. Frame generation: [`PresentQueue::wait_behind`] the FG evaluation on
+//!    `GRAPHICS`, record FG / Frame Warp on lists executed on
+//!    [`PresentQueue::queue`], present, [`Present::presented`].
+//! 4. Resize / teardown: [`PresentQueue::idle`] and act on its
+//!    [`DrainOutcome`] (never recycle on anything but `Drained`).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
@@ -26,6 +43,19 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
+
+/// A `warn!` said the first four times and at powers of two after, per call
+/// site: present-path failures repeat every frame. Stands in for
+/// `larp-more-better`'s `crate::pacing::unpaced!`.
+macro_rules! warn_limited {
+    ($($arg:tt)*) => {{
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let times = SAID.fetch_add(1, Relaxed) + 1;
+        if times <= 4 || times.is_power_of_two() {
+            ::tracing::warn!(times, $($arg)*);
+        }
+    }};
+}
 
 /// Explicit GPU queue drain outcome.
 ///
@@ -213,13 +243,23 @@ unsafe impl Send for PresentQueue {}
 // SAFETY: as above.
 unsafe impl Sync for PresentQueue {}
 
+/// Cards with less dedicated memory than this get the dedicated queue by
+/// default (`larp-more-better` `heaps::LOW_END`).
+const LOW_END: u64 = 10 << 30;
+
+/// Whether a card of `dedicated` bytes of its own memory (0: unknown) is a
+/// low-VRAM one.
+pub(crate) fn low_end(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < LOW_END
+}
+
 /// Whether a native swap chain goes on a dedicated `PresentQueue`:
 /// - Unset / empty: enabled for native FG, Frame Warp, or a low-VRAM GPU
 /// - `0` / `off` / `false`: OFF
 /// - Any other value (`1`, `on`, `fallback`): ON
 fn wanted(value: Option<&str>, dedicated: u64, frame_generation: bool, frame_warp: bool) -> bool {
     match value.map(str::trim) {
-        None | Some("") => frame_generation || frame_warp || crate::heaps::low_end(dedicated),
+        None | Some("") => frame_generation || frame_warp || low_end(dedicated),
         Some(v)
             if v == "0"
                 || v.eq_ignore_ascii_case("off")
@@ -311,6 +351,28 @@ pub(crate) fn create(
     }
 }
 
+/// The dedicated video memory of `device`'s adapter, in bytes (0: unknown).
+pub(crate) fn dedicated_of(device: &ID3D12Device) -> u64 {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+    // SAFETY: plain DXGI queries of a live device's adapter.
+    unsafe {
+        let luid = device.GetAdapterLuid();
+        CreateDXGIFactory1::<IDXGIFactory4>()
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .and_then(|adapter| adapter.GetDesc1())
+            .map_or(0, |desc| desc.DedicatedVideoMemory as u64)
+    }
+}
+
+/// [`create`] with the adapter's dedicated memory looked up ([`dedicated_of`]).
+pub(crate) fn create_for(
+    device: &ID3D12Device,
+    frame_generation: bool,
+    frame_warp: bool,
+) -> Option<Arc<PresentQueue>> {
+    create(device, dedicated_of(device), frame_generation, frame_warp)
+}
+
 impl PresentQueue {
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
@@ -328,9 +390,18 @@ impl PresentQueue {
             // SAFETY: our queue and fence; signal was sent above.
             .and_then(|value| unsafe { self.queue.Wait(&self.behind, value) });
         if let Err(e) = &waited {
-            crate::pacing::unpaced!(warn, error = %e, "presents: PresentQueue wait behind graphics queue failed");
+            warn_limited!(error = %e, "presents: PresentQueue wait behind graphics queue failed");
         }
         waited.is_ok()
+    }
+
+    /// Orders this queue behind everything submitted to `graphics` so far
+    /// (the FG evaluation inputs): a frame-generation or Frame Warp present
+    /// on this queue waits only for that, never for later title draws.
+    /// `false` if quarantined or the cross-queue signal or wait failed: the
+    /// caller must not read `graphics`' results on this queue then.
+    pub(crate) fn wait_behind(&self, graphics: &ID3D12CommandQueue) -> bool {
+        !self.is_quarantined() && self.behind(graphics)
     }
 
     pub(crate) fn present(&self) -> Present<'_> {
@@ -355,7 +426,7 @@ impl PresentQueue {
         if value != 0 {
             // SAFETY: live queue and our fence; signal was sent.
             if let Err(e) = unsafe { graphics.Wait(&self.after, value) } {
-                crate::pacing::unpaced!(warn, error = %e, "presents: graphics queue wait for prior present failed");
+                warn_limited!(error = %e, "presents: graphics queue wait for prior present failed");
                 return false;
             }
         }
@@ -409,8 +480,7 @@ impl PresentQueue {
                 Some(made)
             }
             (created, _) => {
-                crate::pacing::unpaced!(
-                    warn,
+                warn_limited!(
                     error = ?created.err(),
                     "presents: could not create plain-present staging texture"
                 );
@@ -452,8 +522,7 @@ impl PresentQueue {
                 self.quarantined.store(false, Release);
             }
             DrainOutcome::TimedOut => {
-                crate::pacing::unpaced!(
-                    warn,
+                warn_limited!(
                     signalled,
                     completed,
                     value,
@@ -461,8 +530,7 @@ impl PresentQueue {
                 );
             }
             DrainOutcome::DeviceRemoved => {
-                crate::pacing::unpaced!(
-                    warn,
+                warn_limited!(
                     signalled,
                     value,
                     "presents: PresentQueue observed D3D12 device removal (GetCompletedValue == u64::MAX)"
@@ -537,7 +605,7 @@ impl Present<'_> {
                     Ok((allocator, list, 0))
                 })()
             };
-            made.inspect_err(|e| crate::pacing::unpaced!(warn, error = %e, "presents: copy list creation failed"))
+            made.inspect_err(|e| warn_limited!(error = %e, "presents: copy list creation failed"))
                 .ok()
         };
         let Some(index) = free_or_new(&mut plain.lists, done, |l| &mut l.2, new) else {
@@ -587,7 +655,7 @@ impl Present<'_> {
                 Tried::Sent(value)
             }
             Err(e) => {
-                crate::pacing::unpaced!(warn, error = %e, "presents: staging->backbuffer copy failed before execute");
+                warn_limited!(error = %e, "presents: staging->backbuffer copy failed before execute");
                 Tried::Unsent
             }
         };
@@ -600,8 +668,7 @@ impl Present<'_> {
         let attempted = turn.value();
         // SAFETY: our queue and fence.
         if let Err(e) = turn.signal(|value| unsafe { queue.queue.Signal(&queue.after, value) }) {
-            crate::pacing::unpaced!(
-                warn,
+            warn_limited!(
                 error = %e,
                 attempted,
                 "presents: post-present fence signal failed; quarantining staging and copy list until proven drain"
@@ -614,6 +681,42 @@ impl Present<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether `format` takes typed UAV stores on `device` (`larp-more-better`
+    /// `framewarp::typed_store`).
+    fn tests_typed_store(device: &ID3D12Device, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+        // SAFETY: a plain feature query into a correctly sized struct.
+        let ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                std::ptr::from_mut(&mut support).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+            )
+        };
+        ok.is_ok() && (support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0) != 0
+    }
+
+    #[test]
+    fn low_end_is_under_ten_gib_and_unknown_is_not() {
+        assert!(!low_end(0));
+        assert!(low_end(8 << 30));
+        assert!(!low_end(10 << 30));
+        assert!(!low_end(16 << 30), "a 16 GiB card at native 4K stays on the graphics queue by default");
+    }
+
+    #[test]
+    fn free_or_new_reuses_retired_lists_and_settle_drops_unsent() {
+        let mut lists: Vec<u64> = vec![5, 9];
+        assert_eq!(free_or_new(&mut lists, 6, |l| l, || Some(0)), Some(0));
+        assert_eq!(free_or_new(&mut lists, 4, |l| l, || Some(0)), Some(2));
+        assert_eq!(lists.len(), 3);
+        settle(&mut lists, 2, Tried::Unsent, |l| l);
+        assert_eq!(lists, vec![5, 9]);
+        settle(&mut lists, 0, Tried::Sent(11), |l| l);
+        assert_eq!(lists, vec![11, 9]);
+        assert_eq!(free_or_new(&mut lists, 4, |l| l, || None::<u64>), None);
+    }
 
     #[test]
     fn a_value_whose_signal_failed_is_never_waited_for() {
@@ -714,7 +817,7 @@ mod tests {
             let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).expect("device adapter");
             assert_eq!(adapter.GetDesc1().expect("adapter description").Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
             let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            assert!(crate::framewarp::typed_store(&device, format));
+            assert!(tests_typed_store(&device, format));
 
             let pq = create_queue_objects(&device).expect("PresentQueue");
             assert_eq!(pq.queue().GetDesc().Type, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -836,7 +939,10 @@ mod tests {
 
     #[test]
     #[ignore = "requires real D3D12 hardware GPU"]
-    fn d3d12_present_queue_and_framewarp_uav_swapchain_create() {
+    /// This tree's swap chains are render-target only (its Frame Warp writes
+    /// an intermediate, never a UAV back buffer; `larp-more-better`'s UAV
+    /// swap chain is refused with `DXGI_ERROR_INVALID_CALL` on Ada drivers).
+    fn d3d12_present_queue_swapchain_copy_and_present() {
         use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::Common::{
@@ -844,7 +950,7 @@ mod tests {
         };
         use windows::Win32::Graphics::Dxgi::{
             CreateDXGIFactory1, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_UNORDERED_ACCESS, IDXGIFactory4,
+            DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4,
             IDXGISwapChain3,
         };
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -881,10 +987,6 @@ mod tests {
             panic!("D3D12CreateDevice failed: {e}");
         }
         let device = device.expect("D3D12 device");
-        assert!(
-            crate::framewarp::typed_store(&device, DXGI_FORMAT_R8G8B8A8_UNORM),
-            "Blackwell / modern D3D12 GPU must support typed UAV stores on R8G8B8A8_UNORM"
-        );
 
         let pq = create_queue_objects(&device).expect("PresentQueue creation");
         let graphics: ID3D12CommandQueue = unsafe {
@@ -930,7 +1032,7 @@ mod tests {
                 Count: 1,
                 Quality: 0,
             },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_UNORDERED_ACCESS,
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 3,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             ..Default::default()
@@ -938,19 +1040,12 @@ mod tests {
         let swap_chain: IDXGISwapChain3 = unsafe {
             factory
                 .CreateSwapChainForHwnd(pq.queue(), hwnd, &desc, None, None)
-                .expect("UAV swap chain on PresentQueue")
+                .expect("swap chain on PresentQueue")
                 .cast()
                 .expect("IDXGISwapChain3")
         };
 
         let back: ID3D12Resource = unsafe { swap_chain.GetBuffer(0) }.expect("back buffer 0");
-        let back_desc = unsafe { back.GetDesc() };
-        assert!(
-            back_desc
-                .Flags
-                .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-            "PresentQueue swap chain back buffer must retain ALLOW_UNORDERED_ACCESS for framewarp"
-        );
 
         let staging = pq
             .staging(&device, &back)
@@ -967,7 +1062,7 @@ mod tests {
         assert_eq!(pq.idle(), DrainOutcome::Drained);
 
         let removed = unsafe { device.GetDeviceRemovedReason() };
-        assert!(removed.is_ok(), "device removed after PresentQueue UAV present: {removed:?}");
+        assert!(removed.is_ok(), "device removed after PresentQueue present: {removed:?}");
 
         drop(swap_chain);
         let _ = unsafe { DestroyWindow(hwnd) };

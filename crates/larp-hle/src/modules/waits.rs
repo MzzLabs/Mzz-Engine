@@ -3,11 +3,15 @@
 //! polls sleep where its render thread ends a frame and where one of its
 //! pools has run out, and only the place tells those apart.
 //!
-//! The optional `LARP_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
-//! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
+//! LARP_WAIT_SPIN_US opts into short non-alertable single-object polling.
+//! LARP_AUDIO_PACER_HIRES=0 restores native Sleep at the two audio sites.
+//! LARP_SHORT_SLEEP_HIRES=1 opts into high-resolution waitable timers for Sleep(1..=2).
+//! LARP_CS_SPIN_FLOOR enables bounded probes for low-spin title locks.
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 #![allow(non_snake_case)]
 
 use std::hint::spin_loop;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -17,31 +21,43 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 
+use super::apu::workers;
 use crate::{HleModule, hle_export, runtime};
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
 /// only here, before any frame of ours.
 #[unsafe(naked)]
 extern "system" fn Sleep(_ms: u32) {
-    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from)
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from::<false>)
+}
+
+// Choose the entry point when registering imports. Regular Sleep calls
+// skip producer timing. Only eligible short sleeps look up a timer.
+#[unsafe(naked)]
+extern "system" fn timed_Sleep(_ms: u32) {
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from::<true>)
 }
 
 /// `Sleep(ms)` called from `caller`.
-extern "system" fn sleep_from(ms: u32, caller: usize) {
+extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
-    larp_gpu::framewaits::title_sleep(place, ms, || {
-        if place == 0x1e9_51bb {
-            super::audio::scheduling::mixer_pacer();
-        }
-        if audio_pacer_wait(place, ms) {
-            sleep_audio_pacer(ms);
-        } else {
-            // SAFETY: unchanged host wait at every other call site.
+    let sleep = || {
+        let use_hires = (audio_pacer_wait(place, ms) && audio_pacer_hires_enabled())
+            || (short_sleep_hires_wait(ms) && short_sleep_hires_enabled());
+        if !use_hires || !sleep_audio_pacer(ms) {
+            // SAFETY: unchanged host wait, including unsupported timer hosts.
             unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+        }
+    };
+    larp_gpu::framewaits::title_sleep(place, ms, || {
+        if TIMED {
+            workers::timed_sleep(place, ms, sleep);
+        } else {
+            sleep();
         }
     });
 }
@@ -52,42 +68,72 @@ fn audio_pacer_wait(place: usize, ms: u32) -> bool {
     matches!(place, 0x1e9_51bb | 0x43a_e2ad) && (1..=10).contains(&ms)
 }
 
-struct PacerTimer(HANDLE);
+fn audio_pacer_hires_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_AUDIO_PACER_HIRES")
+            .ok()
+            .is_none_or(|s| s.trim() != "0")
+    })
+}
+
+fn parse_short_sleep_hires(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+fn short_sleep_hires_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_short_sleep_hires(std::env::var("LARP_SHORT_SLEEP_HIRES").ok().as_deref());
+        if on {
+            tracing::info!("opt-in high-resolution waitable timer enabled for Sleep(1..=2)");
+        }
+        on
+    })
+}
+
+/// Optional high-resolution timer scope: only `Sleep(1)` and `Sleep(2)`.
+/// Never alters `Sleep(0)` or longer frame-pacing/idle sleeps.
+fn short_sleep_hires_wait(ms: u32) -> bool {
+    (1..=2).contains(&ms)
+}
+
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (PR #219).
+// Coordinator: GPU residency.rs owns PAGING_EVENT and needs the same TLS OwnedHandle lifetime.
+// The TLS owner closes its timer on thread exit, including early wait failures.
+struct PacerTimer(OwnedHandle);
 
 impl PacerTimer {
     fn open() -> Option<Self> {
         use windows_sys::Win32::System::Threading::{
             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
         };
-        let enabled = std::env::var("LARP_AUDIO_PACER_HIRES").ok().is_none_or(|s| s.trim() != "0");
-        if !enabled {
-            return None;
-        }
         // SYNCHRONIZE | TIMER_MODIFY_STATE. The unnamed timer auto-resets.
+        // SAFETY: default security attributes and no name.
         let timer = unsafe {
             CreateWaitableTimerExW(
-                std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x0010_0002,
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                0x0010_0002,
             )
         };
-        (!timer.is_null()).then_some(Self(timer))
+        // Construct the owner only on success. Eager then_some would drop
+        // a null handle when the host lacks high-resolution timers.
+        // SAFETY: a successful CreateWaitableTimerExW transfers one handle.
+        (!timer.is_null()).then(|| Self(unsafe { OwnedHandle::from_raw_handle(timer) }))
     }
 
     fn wait(&self, ms: u32) -> bool {
         use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer};
         let due = -i64::from(ms) * 10_000;
+        let timer = self.0.as_raw_handle();
         // SAFETY: the calling thread owns this handle. Negative due times
         // are relative, in 100 ns units. The wait never polls or spins.
         unsafe {
-            SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) != 0
-                && host_wait_for_single_object(self.0, INFINITE) == 0
+            SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) != 0
+                && host_wait_for_single_object(timer, INFINITE) == 0
         }
-    }
-}
-
-impl Drop for PacerTimer {
-    fn drop(&mut self) {
-        // SAFETY: owns a non-null handle returned by CreateWaitableTimerExW.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
     }
 }
 
@@ -95,22 +141,14 @@ thread_local! {
     static PACER_TIMER: Option<PacerTimer> = PacerTimer::open();
 }
 
-fn sleep_audio_pacer(ms: u32) {
-    use super::audio::telemetry;
-    let start = Instant::now();
-    let precise = PACER_TIMER.try_with(|timer| timer.as_ref().is_some_and(|timer| timer.wait(ms))).unwrap_or(false);
-    if precise {
-        telemetry::PACER_HIGH_RES.hit();
-    } else {
-        // SAFETY: plain wait if the high-resolution timer is unsupported,
-        // disabled, or could not be armed.
-        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
-        telemetry::PACER_HOST_SLEEP.hit();
-    }
-    let overshoot = start.elapsed().saturating_sub(Duration::from_millis(u64::from(ms))).as_micros() as u64;
-    if overshoot >= 1_000 {
-        telemetry::PACER_OVERSHOOT.record(overshoot);
-    }
+fn sleep_audio_pacer(ms: u32) -> bool {
+    // Timer creation and arming may change the thread's Win32 error.
+    let saved = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let waited = PACER_TIMER
+        .try_with(|timer| timer.as_ref().is_some_and(|timer| timer.wait(ms)))
+        .unwrap_or(false);
+    unsafe { windows_sys::Win32::Foundation::SetLastError(saved) };
+    waited
 }
 
 #[cfg(test)]
@@ -127,12 +165,236 @@ fn only_short_audio_pacer_calls_use_the_precise_wait() {
     assert!(!audio_pacer_wait(0x43c_4140, 4));
 }
 
+// Coordinator: add LARP_PATCH_INSERTQ, LARP_AUDIO_PACER_HIRES, LARP_WAIT_SPIN_US and LARP_CS_SPIN_FLOOR to manifest.rs RUNTIME_ONLY.
+// Keep this host override out of the HLE export table so a denied DLL stays denied.
+pub mod spin_floor {
+    //! Optional spin before a title critical section's normal blocking enter.
+    //! The process keeps the title's requested initialization count and flags.
+
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    use windows_sys::Win32::System::Threading::{
+        CRITICAL_SECTION, EnterCriticalSection, GetCurrentProcess, GetProcessAffinityMask,
+        TryEnterCriticalSection,
+    };
+
+    // The eight busy SysDependency workers, title-main, and one render or
+    // housekeeping thread. Reserve eight recorders during overlap.
+    const UPDATE_RESERVE: u32 = 10;
+    const MAX_FLOOR: u32 = 16_384;
+    static FLOOR: AtomicU32 = AtomicU32::new(0);
+    static AVAILABLE: AtomicU32 = AtomicU32::new(0);
+    const RECORDERS: u32 = 8;
+    static TRACKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(super) fn configure() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(configure_once);
+    }
+
+    fn configure_once() {
+        let Some(raw) = std::env::var_os("LARP_CS_SPIN_FLOOR") else {
+            return;
+        };
+        let Some(floor) = raw
+            .to_str()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|&value| value <= MAX_FLOOR)
+        else {
+            tracing::warn!(value = %raw.to_string_lossy(), "LARP_CS_SPIN_FLOOR requires an integer from 0 through {MAX_FLOOR}");
+            return;
+        };
+        if floor == 0 {
+            return;
+        }
+        let (mut mask, mut system) = (0, 0);
+        // SAFETY: both outputs are writable masks for this process.
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut mask, &mut system) } == 0 {
+            return;
+        }
+        // Tequila already accounts for the fast-core / L3-domain restriction.
+        let logical = mask
+            .count_ones()
+            .min(crate::modules::placement::effective_title_threads() as u32);
+        AVAILABLE.store(logical, Relaxed);
+        let floor = larp_core::thread_policy::pause_calibrated_spins(floor);
+        FLOOR.store(floor, Relaxed);
+        larp_core::phase::enable_run_phases_tracking();
+        tracing::info!(
+            floor,
+            logical_processors = logical,
+            "title critical-section spin floor configured"
+        );
+    }
+
+    fn allowed(
+        floor: u32,
+        original: u32,
+        available: u32,
+        recorders: u32,
+        render_active: bool,
+    ) -> u32 {
+        if original <= 1
+            && available > UPDATE_RESERVE.saturating_add(if render_active { recorders } else { 0 })
+        {
+            floor
+        } else {
+            0
+        }
+    }
+
+    /// Extra probes for a guest lock with an original spin setting of zero or one.
+    fn budget(original: u32) -> u32 {
+        let floor = FLOOR.load(Relaxed);
+        if floor == 0 || original > 1 {
+            return 0;
+        }
+        // Tequila's run_phases detour is build-dependent. Reserve all eight
+        // recorders until we actually observe that detour on this title.
+        let rendering = larp_core::phase::in_run_phases();
+        let tracked = TRACKING.load(Relaxed);
+        if rendering && !tracked {
+            TRACKING.store(true, Relaxed);
+        }
+        allowed(
+            floor,
+            original,
+            AVAILABLE.load(Relaxed),
+            RECORDERS,
+            !tracked || rendering,
+        )
+    }
+
+    // Coordinator: in HleResolver::resolve's successful host arm use modules::waits::spin_floor::enter_override(dll, symbol).unwrap_or(address).
+    /// Apply only after HostPolicy permits the underlying import, preserving host provenance.
+    pub fn enter_override(dll: &str, symbol: &larp_pe::ImportSymbol) -> Option<usize> {
+        if FLOOR.load(Relaxed) == 0 {
+            return None;
+        }
+        let larp_pe::ImportSymbol::Name { name, .. } = symbol else {
+            return None;
+        };
+        if name != "EnterCriticalSection" {
+            return None;
+        }
+        let dll = dll.to_ascii_lowercase();
+        (matches!(dll.as_str(), "kernel32.dll" | "kernelbase.dll")
+            || dll.starts_with("api-ms-win-core-synch-"))
+        .then_some(enter as *const () as usize)
+    }
+
+    unsafe extern "system" fn enter(lock: *mut CRITICAL_SECTION) {
+        // Windows publishes SpinCount in the CRITICAL_SECTION layout. Only use
+        // raw zero and one, leaving platform-specific flags and dynamic counts
+        // to Windows. TryEnterCriticalSection preserves recursive acquisition.
+        // SAFETY: the caller passes an initialized, naturally aligned critical section.
+        let original = unsafe {
+            std::sync::atomic::AtomicUsize::from_ptr(&raw mut (*lock).SpinCount).load(Relaxed)
+        };
+        let probes = budget(u32::try_from(original).unwrap_or(u32::MAX));
+        if probes != 0 {
+            let last_error = unsafe { GetLastError() };
+            // One initial try catches uncontended and recursive entry. Only
+            // poll the Windows owner field after contention, leaving the owner
+            // free to write its cache line and release the section.
+            let owner =
+                unsafe { std::sync::atomic::AtomicPtr::from_ptr(&raw mut (*lock).OwningThread) };
+            if unsafe { TryEnterCriticalSection(lock) } != 0 {
+                unsafe { SetLastError(last_error) };
+                return;
+            }
+            for _ in 0..probes {
+                if owner.load(Relaxed).is_null() && unsafe { TryEnterCriticalSection(lock) } != 0 {
+                    unsafe { SetLastError(last_error) };
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+            unsafe { SetLastError(last_error) };
+        }
+        unsafe { EnterCriticalSection(lock) };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn enter_override_respects_host_policy_and_guest_recursion() {
+            configure();
+            use crate::{HleResolver, HostPolicy, ImportResolver, Provenance, Resolution};
+            use larp_pe::ImportSymbol;
+            use windows_sys::Win32::System::Threading::{
+                DeleteCriticalSection, InitializeCriticalSectionAndSpinCount, LeaveCriticalSection,
+            };
+
+            let symbol = ImportSymbol::Name {
+                hint: 0,
+                name: "EnterCriticalSection".into(),
+            };
+            let denied = HleResolver::new(HostPolicy::none());
+            assert!(matches!(
+                denied.resolve("kernel32.dll", &symbol),
+                Resolution::Missing
+            ));
+            let resolver = HleResolver::default();
+            let Resolution::Found {
+                address,
+                provenance: Provenance::Host,
+            } = resolver.resolve("KERNEL32.DLL", &symbol)
+            else {
+                panic!("missing host critical section");
+            };
+            let enabled = FLOOR.load(Relaxed) != 0;
+            let replacement = enter_override("KERNEL32.DLL", &symbol);
+            assert_eq!(replacement.is_some(), enabled);
+            assert_eq!(
+                replacement.unwrap_or(address) == enter as *const () as usize,
+                enabled
+            );
+            assert_eq!(
+                enter_override("api-ms-win-core-synch-l1-2-0.dll", &symbol).is_some(),
+                enabled
+            );
+            assert!(enter_override("other.dll", &symbol).is_none());
+            assert!(enter_override("kernelbase.dll", &ImportSymbol::Ordinal(1)).is_none());
+
+            // SAFETY: this thread initializes, recursively enters and balances
+            // both acquisitions before destroying its private critical section.
+            unsafe {
+                let mut lock = CRITICAL_SECTION::default();
+                assert_ne!(InitializeCriticalSectionAndSpinCount(&raw mut lock, 0), 0);
+                let original = lock.SpinCount;
+                enter(&raw mut lock);
+                enter(&raw mut lock);
+                assert_eq!(lock.RecursionCount, 2);
+                assert_eq!(lock.SpinCount, original);
+                LeaveCriticalSection(&raw mut lock);
+                LeaveCriticalSection(&raw mut lock);
+                DeleteCriticalSection(&raw mut lock);
+            }
+        }
+
+        #[test]
+        fn floor_respects_guest_setting_and_recorder_headroom() {
+            assert_eq!(allowed(1500, 0, 16, 8, false), 1500);
+            assert_eq!(allowed(1500, 1, 16, 5, true), 1500);
+            assert_eq!(allowed(1500, 0, 16, 6, true), 0);
+            assert_eq!(allowed(1500, 0, 10, 1, false), 0);
+            assert_eq!(allowed(1500, 2, 24, 8, false), 0);
+            assert_eq!(allowed(0, 0, 16, 1, true), 0);
+        }
+    }
+}
+
 /// Maximum spin window accepted from the environment. Longer windows
 /// have already shown diminishing returns and can steal time from workers.
 const MAX_WAIT_SPIN_US: u32 = 200;
 
-/// Poll cadence while the title's wait is in its short spin window.
-const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
+// Back off after early misses. Bound both kernel transitions and PAUSE
+// instructions independently of clock progress, even on a stalled clock.
+const MAX_POLLS: u32 = 16;
+const MAX_PAUSES_PER_POLL: usize = 512;
 
 /// Parse the opt-in spin window, keeping malformed values and unset values off.
 fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
@@ -180,42 +442,57 @@ fn wait_spin_us() -> u32 {
 /// the caller. Only WAIT_TIMEOUT is safe to retry. If the object is signaled
 /// after the last poll, it remains signaled for the final blocking wait.
 ///
-/// A finite timeout can be extended by the spin window plus one in-flight poll;
-/// INFINITE remains infinite because internal WAIT_TIMEOUT results are never returned.
+/// Keep fractional milliseconds in the blocking wait (Win32 rounds to ms),
+/// but charge whole milliseconds lost to preemption against finite timeouts.
 #[inline]
-fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
+fn wait_with_spin(timeout_ms: u32, spin_us: u32, wait: impl FnMut(u32) -> u32) -> u32 {
+    poll_then_wait(timeout_ms, spin_us, wait, Instant::now)
+}
+
+#[inline]
+fn poll_then_wait(
+    timeout_ms: u32,
+    spin_us: u32,
+    mut wait: impl FnMut(u32) -> u32,
+    mut clock: impl FnMut() -> Instant,
+) -> u32 {
     if timeout_ms == 0 || spin_us == 0 {
         return wait(timeout_ms);
     }
 
-    let deadline = Instant::now() + Duration::from_micros(u64::from(spin_us));
-    let mut first_poll = true;
-    loop {
-        if !first_poll && Instant::now() >= deadline {
-            break;
-        }
-        first_poll = false;
-
+    let start = clock();
+    let deadline = start + Duration::from_micros(u64::from(spin_us));
+    'poll: for attempt in 0..MAX_POLLS {
         let result = wait(0);
         if result != WAIT_TIMEOUT {
             return result;
         }
-
-        let now = Instant::now();
-        if now >= deadline {
+        let now = clock();
+        let next_poll = now + Duration::from_micros(1 << attempt.min(4));
+        if attempt + 1 == MAX_POLLS || next_poll >= deadline {
             break;
         }
-
-        let next_poll = now + WAIT_POLL_INTERVAL;
-        while {
-            let now = Instant::now();
-            now < next_poll && now < deadline
-        } {
+        for _ in 0..MAX_PAUSES_PER_POLL {
             spin_loop();
+            let now = clock();
+            if now >= deadline {
+                break 'poll;
+            }
+            if now >= next_poll {
+                continue 'poll;
+            }
         }
+        break;
     }
 
-    wait(timeout_ms)
+    if timeout_ms == u32::MAX {
+        return wait(timeout_ms);
+    }
+    let elapsed_ms = clock().duration_since(start).as_millis();
+    if elapsed_ms >= u128::from(timeout_ms) {
+        return WAIT_TIMEOUT;
+    }
+    wait(timeout_ms - elapsed_ms as u32)
 }
 
 /// Alertable waits are passed straight through so APC delivery remains exactly
@@ -252,7 +529,16 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
 }
 
 pub(crate) fn module() -> HleModule {
-    let mut exports = vec![hle_export!(Sleep)];
+    // Registry construction runs once before the first host import lookup.
+    spin_floor::configure();
+    // Resolve environment settings before guest threads compete on first Sleep.
+    audio_pacer_hires_enabled();
+    short_sleep_hires_enabled();
+    let mut export = hle_export!(Sleep);
+    if workers::timing_enabled() {
+        export.address = timed_Sleep as *const () as usize;
+    }
+    let mut exports = vec![export];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
     if wait_spin_us() != 0 {
@@ -274,6 +560,52 @@ mod tests {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, ReleaseMutex, SetEvent,
     };
+
+    #[test]
+    fn short_sleep_hires_is_opt_in_and_scoped_to_one_and_two_ms() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("typo")] {
+            assert!(!parse_short_sleep_hires(off), "{off:?}");
+        }
+        for on in ["1", " true ", "ON", "yes"] {
+            assert!(parse_short_sleep_hires(Some(on)), "{on}");
+        }
+        assert!(short_sleep_hires_wait(1));
+        assert!(short_sleep_hires_wait(2));
+        for ms in [0, 3, 10, 13, 16, u32::MAX] {
+            assert!(!short_sleep_hires_wait(ms), "{ms}");
+        }
+    }
+
+    #[test]
+    fn thread_local_pacer_preserves_last_error_even_on_fallback() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        std::thread::spawn(|| {
+            for error in [123, 456] {
+                // SAFETY: read and write this test thread's own error slot.
+                unsafe { SetLastError(error) };
+                let _ = sleep_audio_pacer(1);
+                assert_eq!(unsafe { GetLastError() }, error);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn wait_hooks_are_opt_in_and_preserve_the_selected_sleep_entry() {
+        let module = module();
+        let enabled = parse_wait_spin_us(std::env::var("LARP_WAIT_SPIN_US").ok().as_deref()) != 0;
+        for name in ["WaitForSingleObject", "WaitForSingleObjectEx"] {
+            assert_eq!(module.exports.iter().any(|e| e.name == name), enabled);
+        }
+        let sleep = module.exports.iter().find(|e| e.name == "Sleep").unwrap();
+        let expected = if workers::timing_enabled() {
+            timed_Sleep
+        } else {
+            Sleep
+        };
+        assert_eq!(sleep.address, expected as *const () as usize);
+    }
 
     #[test]
     fn spin_setting_is_off_by_default_and_bounded() {
@@ -322,22 +654,87 @@ mod tests {
     }
 
     #[test]
-    fn final_wait_keeps_the_callers_original_timeout() {
-        for original_timeout in [17, u32::MAX] {
+    fn final_wait_charges_only_whole_ms_and_preserves_infinite() {
+        for (timeout, elapsed_us, remaining) in [
+            (17, 199, 17),
+            (17, 3_900, 14),
+            (17, 17_000, 0),
+            (u32::MAX, 17_000, u32::MAX),
+        ] {
+            let start = Instant::now();
+            let mut now = start;
             let mut calls = Vec::new();
-            let result = wait_with_spin(original_timeout, 1, |timeout| {
-                calls.push(timeout);
-                if timeout == 0 {
-                    WAIT_TIMEOUT
-                } else {
-                    WAIT_OBJECT_0
-                }
-            });
+            let result = poll_then_wait(
+                timeout,
+                50,
+                |ms| {
+                    calls.push(ms);
+                    if ms == 0 { WAIT_TIMEOUT } else { WAIT_OBJECT_0 }
+                },
+                || std::mem::replace(&mut now, start + Duration::from_micros(elapsed_us)),
+            );
 
-            assert_eq!(result, WAIT_OBJECT_0);
-            assert_eq!(calls.first(), Some(&0));
-            assert_eq!(calls.last(), Some(&original_timeout));
+            if remaining == 0 {
+                assert_eq!(result, WAIT_TIMEOUT);
+                assert_eq!(calls, [0]);
+            } else {
+                assert_eq!(result, WAIT_OBJECT_0);
+                assert_eq!(calls, [0, remaining]);
+            }
         }
+    }
+
+    #[test]
+    fn polling_is_bounded_even_if_the_clock_stalls() {
+        for step in [Duration::ZERO, Duration::from_nanos(500)] {
+            let mut now = Instant::now();
+            let mut reads = 0;
+            let mut calls = Vec::new();
+            let result = poll_then_wait(
+                u32::MAX,
+                MAX_WAIT_SPIN_US,
+                |ms| {
+                    calls.push(ms);
+                    assert!(calls.len() <= MAX_POLLS as usize + 1);
+                    if ms == 0 { WAIT_TIMEOUT } else { WAIT_OBJECT_0 }
+                },
+                || {
+                    reads += 1;
+                    assert!(reads <= MAX_PAUSES_PER_POLL + 2);
+                    now += step;
+                    now
+                },
+            );
+            assert_eq!(result, WAIT_OBJECT_0);
+            assert_eq!(calls.pop(), Some(u32::MAX));
+            let expected = if step.is_zero() {
+                1
+            } else {
+                MAX_POLLS as usize
+            };
+            assert_eq!(calls.len(), expected);
+            assert!(calls.iter().all(|&ms| ms == 0));
+        }
+    }
+
+    #[test]
+    fn signaled_semaphore_consumes_one_permit_per_wait() {
+        use windows_sys::Win32::System::Threading::CreateSemaphoreW;
+        // SAFETY: unnamed semaphore with two permits, owned by this test.
+        let raw = unsafe { CreateSemaphoreW(std::ptr::null(), 2, 2, std::ptr::null()) };
+        assert!(!raw.is_null());
+        let semaphore = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            let result = wait_with_spin(100, MAX_WAIT_SPIN_US, |ms| {
+                calls.push(ms);
+                // SAFETY: the semaphore stays open throughout the wait.
+                unsafe { host_wait_for_single_object(semaphore.as_raw_handle(), ms) }
+            });
+            assert_eq!(result, WAIT_OBJECT_0);
+        }
+        assert_eq!(calls, [0, 0]);
+        assert_eq!(unsafe { host_wait_for_single_object(raw, 0) }, WAIT_TIMEOUT);
     }
 
     #[test]

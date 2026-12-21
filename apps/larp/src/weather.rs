@@ -1,16 +1,21 @@
 //! Dynamic weather progression and seasonal schedule fixes, installed before
 //! the title runs (`larp_game::hooks::Weather`).
 //!
-//! Community weather-transition fix (GPL-3.0-or-later); the
+//! Ported from the community fix by sov87
+//! (<https://github.com/sov87/larp-weather-fix>, commit 4a675df,
+//! GPL-3.0-or-later), whose own patch targets `larp-dilih` `rel/1.2.2`, with
+//! the scripted-weather, mission/preset and weather-mutex follow-ups of
+//! larp-more-better v0.7.0 (GPL-3.0-or-later); the
 //! hooks here are rebased onto this tree's build table.
 //!
 //! All seasonal weather equivalences and cycle/subseason hashes are discovered
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
-//! Opt-in: the fixes are installed only when `LARP_WEATHER_FIX=1` and this
-//! build has a weather hook table (`larp_game::hooks::Hooks::weather`). They
-//! are not installed, and no state of theirs is armed, otherwise.
+//! On by default: the fixes are installed unless `LARP_WEATHER_FIX` is `0`,
+//! `off`, `false` or `no`, and only when this build has a weather hook table
+//! (`larp_game::hooks::Hooks::weather`). They are not installed, and no state
+//! of theirs is armed, otherwise.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -33,6 +38,10 @@ struct At {
 }
 
 static AT: OnceLock<At> = OnceLock::new();
+
+pub fn installed() -> bool {
+    AT.get().is_some()
+}
 
 fn at() -> &'static At {
     AT.get().expect("weather hooks installed before title runs")
@@ -1190,6 +1199,8 @@ extern "system" fn hook_update_dynamic() {
     let orig: extern "system" fn() =
         unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };
     orig();
+    // SAFETY: still on the title thread, immediately after its dynamic update.
+    unsafe { crate::rain::tick() };
 
     unsafe {
         if !weather_tables_ready(t) {
@@ -1335,8 +1346,8 @@ extern "system" fn hook_update_dynamic() {
 // Installation
 // ---------------------------------------------------------------------------
 
-/// Whether `LARP_WEATHER_FIX` (or `LARP_WEATHER`) enables the seasonal dynamic weather fix.
-/// Enabled by default; `0`, `off`, or `false` disables it.
+/// Whether `LARP_WEATHER_FIX` asks for the fixes: on by default (unset or
+/// empty), and off only for `0`, `off`, `false` or `no` (any case).
 fn parse_enabled(value: Option<&str>) -> bool {
     match value.map(str::trim) {
         None | Some("") => true,
@@ -1346,17 +1357,13 @@ fn parse_enabled(value: Option<&str>) -> bool {
 
 fn env_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let legacy = std::env::var("LARP_WEATHER").ok();
-        let fix = std::env::var("LARP_WEATHER_FIX").ok();
-        parse_enabled(fix.as_deref()) && parse_enabled(legacy.as_deref())
-    })
+    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_WEATHER_FIX").ok().as_deref()))
 }
 
 /// Atomically places the 1 byte patch + 10 detours; if ANY site fails to patch
 /// or detour, rolls back every previously placed site and clears its original
 /// trampoline pointer so the title is never left half-patched (review fix on
-/// upstream PR #3715).
+/// LarpCity PR #3715).
 fn install_all_atomic<FPatch, FDetour, FRestore>(
     w: Weather,
     base: usize,
@@ -1410,7 +1417,7 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if !env_enabled() {
-        tracing::info!("weather: disabled (LARP_WEATHER_FIX=0 / LARP_WEATHER=off)");
+        tracing::info!("weather: disabled (LARP_WEATHER_FIX=0)");
         return;
     }
     let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {

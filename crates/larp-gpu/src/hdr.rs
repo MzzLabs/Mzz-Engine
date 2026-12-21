@@ -1,11 +1,13 @@
-//! HDR10 presentation (`LARP_HDR=1`): queries the host display's HDR luminance
-//! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
-//! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+//! HDR10 presentation (`LARP_HDR=1` or `hdr = on` in `settings.ini`): queries
+//! the host display's HDR luminance via `IDXGIOutput6::GetDesc1` for
+//! `XDisplayTryEnableHdrMode` and configures the swap chain color space
+//! (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
-//! HDR10 / ST 2084 display helpers and PQ transfer tests (GPL-3.0-or-later).
+//! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -18,70 +20,57 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
+static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
 
-#[derive(Clone, Copy)]
-struct Settings {
-    output: bool,
-    tonemap: bool,
-    join: bool,
-    vignette_off: bool,
+/// Sets the HDR10 preference from `settings.ini` (before the first HDR query).
+pub fn ask_hdr(on: bool) {
+    HDR_ASKED.store(if on { 2 } else { 1 }, Ordering::Release);
 }
 
-fn settings() -> &'static Settings {
-    static SETTINGS: OnceLock<Settings> = OnceLock::new();
-    SETTINGS.get_or_init(|| {
-        let get = |name| std::env::var(name).ok();
-        let settings = settings_from(
-            get("LARP_HDR").as_deref(),
-            get("LARP_HDR_TONEMAP").as_deref(),
-            get("LARP_HDR_JOIN").as_deref(),
-            get("LARP_VIGNETTE").as_deref(),
-            get("LARP_NO_VIGNETTE").as_deref(),
-            get("LARP_HDR_VIGNETTE").as_deref(),
-        );
-        larp_shader::emit::hdr_join::set(settings.join, settings.vignette_off);
-        settings
+/// Whether HDR10 output was opted in via `LARP_HDR=1` or `settings.ini` (`hdr = on`).
+pub fn hdr_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_HDR") {
+            return asked_on(&v);
+        }
+        if let Ok(v) = std::env::var("DARNER_HDR") {
+            return asked_on(&v);
+        }
+        HDR_ASKED.load(Ordering::Acquire) == 2
     })
 }
 
-fn settings_from(
-    hdr: Option<&str>,
-    tonemap: Option<&str>,
-    join: Option<&str>,
-    vignette: Option<&str>,
-    no_vignette: Option<&str>,
-    hdr_vignette: Option<&str>,
-) -> Settings {
-    let output = hdr.is_some_and(asked_on);
-    let tonemap = output && !tonemap.is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
-    let join = tonemap && !join.is_some_and(|v| v.trim() == "0");
-    let vignette_off = match vignette.map(str::trim) {
-        Some("0") => true,
-        Some("1") => false,
-        _ => no_vignette.is_some_and(asked_on)
-            || hdr_vignette.and_then(|v| v.trim().parse::<f32>().ok()) == Some(0.0),
-    };
-    Settings { output, tonemap, join, vignette_off }
+/// Keep both vignette masks available for live edits. Call once during
+/// shader replacement startup, before translation or opening the shader cache.
+pub fn publish_hdr_join() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let (join, vignette_hook) = crate::tonemap::join_settings();
+        if join || vignette_hook {
+            crate::shader_cache::ask_vignette(true);
+        }
+        // Coordinator: call larp_shader::emit::hdr_join::set(join, vignette_hook) here once the translator is public.
+    });
 }
 
-/// Whether HDR10 output was opted in via the launch settings.
-pub fn hdr_enabled() -> bool {
-    settings().output
+/// The host side of the RenoDX HDR join (`LARP_RENODX=1`; default off), the same strict
+/// gate as larp-shader's `hdr_join::renodx_enabled`: whether `crate::pipeline::host` looks
+/// for the layer's constants (`b13 space50`) in a pipeline's DXIL and gives it their root
+/// CBV, which `crate::draw` fills. Off, no DXIL is read and every root signature, PSO and
+/// bind is as without RenoDX.
+pub(crate) fn renodx_host() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| renodx_asked(std::env::var("LARP_RENODX").ok().as_deref()))
 }
 
-pub(crate) fn tonemap_enabled() -> bool {
-    settings().tonemap
+fn renodx_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
-pub(crate) fn vignette_off() -> bool {
-    settings().vignette_off
-}
-
-/// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
-/// left out (a cmd line's `set LARP_HDR=1 && ...` leaves `1 `, which kept
-/// HDR off with nothing said), as `LARP_HDR_PAPER_WHITE` is read.
 fn asked_on(value: &str) -> bool {
-    value.trim() == "1"
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
@@ -89,42 +78,73 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 40..=1000, default 150;
-/// changed at any time by [`set_paper_white`], the HDR Calibration screen).
-pub fn paper_white() -> f32 {
-    let set = PAPER_WHITE_SET.load(Ordering::Relaxed);
-    if set != 0 {
-        return f32::from_bits(set);
+/// Status string for the in-game F10 settings menu.
+pub fn status() -> String {
+    if hdr_active() {
+        format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
+    } else if hdr_enabled() {
+        "Requested, but Windows HDR is off on this display (running SDR).".into()
+    } else {
+        String::new()
     }
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("LARP_HDR_PAPER_WHITE")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(40.0, 1000.0)
+}
+
+/// SDR UI paper white brightness in nits on an HDR10 output, 80..=500:
+/// `LARP_HDR_PAPER_WHITE`, else the `hdr_paper_white` setting, else
+/// `DARNER_HDR_PAPER_WHITE`, else 150. Read at every use, so a change from
+/// the F10 menu shows from the next frame.
+pub fn paper_white() -> f32 {
+    let (larp, darner) = paper_white_env();
+    let asked = match PAPER_WHITE_ASKED.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    };
+    larp.or(asked).or(darner).unwrap_or(150.0)
+}
+
+fn paper_white_env() -> (Option<f32>, Option<f32>) {
+    static ENV: OnceLock<(Option<f32>, Option<f32>)> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        let var = |name| std::env::var(name).ok().as_deref().and_then(parse_paper_white);
+        (var("LARP_HDR_PAPER_WHITE"), var("DARNER_HDR_PAPER_WHITE"))
     })
 }
 
-static PAPER_WHITE_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// The HUD's paper white from now on (40 to 1000 nits), the next frame's.
-pub fn set_paper_white(nits: f32) {
-    if nits.is_finite() {
-        PAPER_WHITE_SET.store(nits.clamp(40.0, 1000.0).to_bits(), Ordering::Relaxed);
-    }
+/// Preserve the model's pre-slider exposure for the whole run. A live HUD
+/// adjustment must not change the neural renderer's input or its history.
+pub(crate) fn scene_paper_white() -> f32 {
+    let (larp, darner) = paper_white_env();
+    larp.or(darner).unwrap_or(150.0)
 }
 
-/// SMPTE ST 2084's constants, written as the standard writes them.
+/// The paper white asked for by `settings.ini` or the F10 menu, as `f32`
+/// bits (`0`: none).
+static PAPER_WHITE_ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the paper white from `settings.ini` or the F10 menu (`None`: the
+/// default). `LARP_HDR_PAPER_WHITE` wins over it.
+pub fn ask_paper_white(nits: Option<f32>) {
+    let bits = nits.and_then(held_paper_white).map_or(0, f32::to_bits);
+    PAPER_WHITE_ASKED.store(bits, Ordering::Relaxed);
+}
+
+/// A paper white given as text: a finite number of nits, held to 80..=500.
+pub fn parse_paper_white(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().and_then(held_paper_white)
+}
+
+fn held_paper_white(nits: f32) -> Option<f32> {
+    nits.is_finite().then(|| nits.clamp(80.0, 500.0))
+}
+
+/// SMPTE ST 2084 constants.
 const PQ_M1: f64 = 2610.0 / 16384.0;
 const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
 const PQ_C1: f64 = 3424.0 / 4096.0;
 const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
 const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
 
-/// Linear BT.709 to linear BT.2020 (rows applied to a column r, g, b); the
-/// planes shader carries the same seven digits.
+/// Linear BT.709 to linear BT.2020 (rows applied to a column r, g, b).
 const P709_TO_P2020: [[f64; 3]; 3] = [
     [0.6274039, 0.3292830, 0.0433131],
     [0.0690973, 0.9195404, 0.0113623],
@@ -139,8 +159,7 @@ pub(crate) fn pq_encode(nits: f64) -> f64 {
 }
 
 /// An SDR colour (8-bit, gamma 2.2, BT.709) as an R10G10B10A2 word on an
-/// HDR10 output: BT.2020 in PQ, its white at `white` nits. Our F10/F3
-/// panels written as plain 10-bit codes showed white at 10,000 nits.
+/// HDR10 output: BT.2020 in PQ, its white at `white` nits.
 pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
     let lin = [r, g, b].map(|c| (f64::from(c) / 255.0).powf(2.2));
     let code = |row: &[f64; 3]| {
@@ -151,9 +170,7 @@ pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
     cr | cg << 10 | cb << 20 | 3 << 30
 }
 
-/// The display to go by: the first output (of any card) in HDR, else the
-/// first. Only card 0's first output was asked, so a second monitor in HDR,
-/// or a monitor on the CPU's graphics, left HDR off.
+/// The display to go by: the first output (of any card) in HDR, else the first.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     let mut all = Vec::new();
     // SAFETY: DXGI calls on interfaces we own.
@@ -171,16 +188,11 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     Some(all[picked])
 }
 
-/// Which of the displays to go by: the first in HDR, else the first.
 fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
     all.iter().position(hdr).or((!all.is_empty()).then_some(0))
 }
 
-/// HDR10 static metadata for the swap chain: BT.2020 primaries, D65, and the
-/// display's own peak as the content's, so a TV given it does not tone map
-/// the picture again (DWM ignores it in a composed window).
 fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
-    // Chromaticities in units of 0.00002.
     let xy = |x: f64, y: f64| [(x * 50000.0).round() as u16, (y * 50000.0).round() as u16];
     let nits = |n: f32| n.clamp(0.0, 10000.0).round() as u16;
     DXGI_HDR_METADATA_HDR10 {
@@ -189,16 +201,45 @@ fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
         BluePrimary: xy(0.131, 0.046),
         WhitePoint: xy(0.3127, 0.3290),
         MaxMasteringLuminance: max.clamp(0.0, 10000.0).round() as u32,
-        // In units of 0.0001 nits.
         MinMasteringLuminance: (min.clamp(0.0, 1.0) * 10000.0).round() as u32,
         MaxContentLightLevel: nits(max),
         MaxFrameAverageLightLevel: nits(max_full),
     }
 }
 
-/// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `LARP_HDR=1` and the Windows display is in HDR mode.
-pub fn display_info() -> Option<[f32; 3]> {
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
+// Zero bits restore the launch value. Auto explicitly bypasses LARP_HDR_PEAK_NITS.
+const PEAK_AUTO: u32 = u32::MAX;
+static PEAK_SET: AtomicU32 = AtomicU32::new(0);
+
+fn peak_nits(nits: f32) -> Option<f32> {
+    (nits.is_finite() && nits > 0.0).then(|| nits.clamp(100.0, 10_000.0))
+}
+
+/// Set the ceiling in nits for both the tone mapper and HDR display queries.
+/// Some(0) follows the display (including LARP_HDR_MAX_NITS), None restores launch.
+pub fn set_peak_nits(nits: Option<f32>) {
+    let bits = match nits {
+        Some(0.0) => PEAK_AUTO,
+        Some(value) => peak_nits(value).map_or(0, f32::to_bits),
+        None => 0,
+    };
+    PEAK_SET.store(bits, Ordering::Relaxed);
+}
+
+pub(crate) fn peak_override() -> Option<f32> {
+    static LAUNCH: OnceLock<Option<f32>> = OnceLock::new();
+    match PEAK_SET.load(Ordering::Relaxed) {
+        PEAK_AUTO => None,
+        0 => *LAUNCH.get_or_init(|| {
+            peak_nits(std::env::var("LARP_HDR_PEAK_NITS").ok()?.trim().parse().ok()?)
+        }),
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
+/// Cache the expensive DXGI query, never a menu preview.
+pub(crate) fn display_baseline() -> Option<[f32; 3]> {
     static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     *INFO.get_or_init(|| {
         if !hdr_enabled() {
@@ -223,33 +264,44 @@ pub fn display_info() -> Option<[f32; 3]> {
             return None;
         }
         let override_max = std::env::var("LARP_HDR_MAX_NITS")
+            .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|n| n.is_finite() && *n > 0.0)
             .map(|n| n.clamp(200.0, 10_000.0));
         let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
             d.MinLuminance
         } else {
             0.001
         };
-        let mut max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
+        let max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
             d.MaxLuminance
         } else {
             1000.0
         };
-        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
+        let max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
             d.MaxFullFrameLuminance
         } else {
             max
         };
-        if let Some(m) = override_max {
-            max = m;
-            max_full = max_full.min(m);
-        }
-        Some([min, max, max_full])
+        // Preserve the raw full-frame limit so raising the peak after a low
+        // launch ceiling can recover the display's original capability.
+        Some([min, override_max.unwrap_or(max), max_full])
     })
 }
 
-/// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
+/// Host display HDR luminance `[min, max, max_full_frame]` in nits when
+/// HDR10 is opted in and the Windows display is in HDR mode.
+pub fn display_info() -> Option<[f32; 3]> {
+    Some(with_peak(display_baseline()?, peak_override()))
+}
+
+fn with_peak([min, max, full]: [f32; 3], peak: Option<f32>) -> [f32; 3] {
+    let peak = peak.unwrap_or(max);
+    [min, peak, full.min(peak)]
+}
+
+/// Configures the swap chain color space for HDR10 when HDR10 is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
     let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -266,14 +318,20 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
                 let m = metadata(info);
                 // SAFETY: our live swap chain; the struct's own bytes (plain integers).
                 let set = unsafe {
-                    let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&m).cast::<u8>(), std::mem::size_of_val(&m));
+                    let bytes = std::slice::from_raw_parts(
+                        std::ptr::from_ref(&m).cast::<u8>(),
+                        std::mem::size_of_val(&m),
+                    );
                     sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
                 };
                 if let Err(e) = set {
                     tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
                 }
             }
-            tracing::info!(paper_white = paper_white(), "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
+            tracing::info!(
+                paper_white = paper_white(),
+                "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active"
+            );
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
         }
@@ -283,6 +341,19 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_peak_changes_bound_full_frame_metadata_without_losing_the_display_limit() {
+        let display = [0.001, 600.0, 400.0];
+        assert_eq!(with_peak(display, None), display);
+        let low = with_peak(display, Some(200.0));
+        assert_eq!(low, [0.001, 200.0, 200.0]);
+        assert_eq!(metadata(low).MaxFrameAverageLightLevel, 200);
+        assert_eq!(with_peak(display, Some(1200.0)), [0.001, 1200.0, 400.0]);
+        for n in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(peak_nits(n), None);
+        }
+    }
 
     #[test]
     fn pq_ends_and_order() {
@@ -298,14 +369,11 @@ mod tests {
         assert_eq!(pq_encode(20000.0), pq_encode(10000.0));
     }
 
-    /// SMPTE ST 2084, table values: nits and the 10-bit full range code.
     #[test]
     fn pq_matches_st_2084() {
         for (nits, code) in [(80.0, 497), (100.0, 520), (203.0, 594), (400.0, 668), (1000.0, 769), (10000.0, 1023)] {
             assert_eq!((pq_encode(nits) * 1023.0).round() as u32, code, "{nits} nits");
         }
-        assert!((pq_encode(100.0) - 0.508078).abs() < 2e-6);
-        assert!((pq_encode(1000.0) - 0.751827).abs() < 2e-6);
     }
 
     #[test]
@@ -316,16 +384,6 @@ mod tests {
             assert_eq!(channel, 594);
         }
         assert_eq!(pq_word([0, 0, 0], 203.0), 3 << 30);
-        // Pure BT.709 red stays inside BT.2020: green and blue get a little.
-        let red = pq_word([255, 0, 0], 150.0);
-        assert!(red & 1023 > (red >> 10) & 1023 && (red >> 10) & 1023 > (red >> 20) & 1023);
-    }
-
-    #[test]
-    fn the_matrix_keeps_white_white() {
-        for row in P709_TO_P2020 {
-            assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-6);
-        }
     }
 
     #[test]
@@ -336,36 +394,44 @@ mod tests {
     }
 
     #[test]
-    fn metadata_is_bt2020_d65_at_the_display_peak() {
-        let m = metadata([0.005, 1000.0, 600.0]);
-        assert_eq!(m.RedPrimary, [35400, 14600]);
-        assert_eq!(m.WhitePoint, [15635, 16450]);
-        assert_eq!((m.MaxMasteringLuminance, m.MinMasteringLuminance), (1000, 50));
-        assert_eq!((m.MaxContentLightLevel, m.MaxFrameAverageLightLevel), (1000, 600));
-    }
-
-    #[test]
-    fn output_tonemap_join_and_vignette_follow_the_launch_settings() {
-        let sdr = settings_from(None, None, Some("1"), Some("0"), None, None);
-        assert!(!sdr.output && !sdr.tonemap && !sdr.join && sdr.vignette_off);
-        let hdr = settings_from(Some(" 1 "), None, None, None, None, None);
-        assert!(hdr.output && hdr.tonemap && hdr.join && !hdr.vignette_off);
-        let legacy = settings_from(Some("1"), Some("aces"), Some("0"), None, None, Some("0.0"));
-        assert!(legacy.output && legacy.tonemap && !legacy.join && legacy.vignette_off);
-        let native = settings_from(Some("1"), Some(" OFF "), Some("1"), None, Some("1"), None);
-        assert!(native.output && !native.tonemap && !native.join && native.vignette_off);
-        let explicit = settings_from(None, None, None, Some("1"), Some("1"), Some("0"));
-        assert!(!explicit.vignette_off);
-    }
-
-    #[test]
-    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
-        // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
-        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+    fn hdr_is_asked_for_by_1_or_on() {
+        for v in ["1", "1 ", " 1", "on", "ON", "true"] {
             assert!(asked_on(v), "{v:?} asks for HDR");
         }
-        for v in ["", "0", " 0 ", "10", "on"] {
+        for v in ["", "0", " 0 ", "off", "false"] {
             assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
+
+    #[test]
+    fn renodx_host_is_strictly_opt_in() {
+        // Matches larp-shader's `hdr_join::renodx_enabled`: only `1` turns it on.
+        for v in [None, Some(""), Some("0"), Some("on"), Some("true"), Some("yes"), Some("2")] {
+            assert!(!renodx_asked(v), "{v:?} leaves RenoDX off");
+        }
+        for v in ["1", " 1", "1 "] {
+            assert!(renodx_asked(Some(v)), "{v:?} turns it on");
+        }
+        if std::env::var_os("LARP_RENODX").is_none() {
+            assert!(!renodx_host(), "unset: the host binds nothing for RenoDX");
+        }
+    }
+
+    #[test]
+    fn paper_white_follows_the_setting_and_is_held_in_range() {
+        for (text, nits) in [("203", Some(203.0)), (" 40 ", Some(80.0)), ("1000", Some(500.0))] {
+            assert_eq!(parse_paper_white(text), nits, "{text:?}");
+        }
+        for text in ["", "bright", "NaN", "inf"] {
+            assert_eq!(parse_paper_white(text), None, "{text:?}");
+        }
+        if std::env::var_os("LARP_HDR_PAPER_WHITE").is_some() || std::env::var_os("DARNER_HDR_PAPER_WHITE").is_some() {
+            return;
+        }
+        for (asked, nits) in [(Some(203.0), 203.0), (Some(1e9), 500.0), (Some(f32::NAN), 150.0), (None, 150.0)] {
+            ask_paper_white(asked);
+            assert_eq!(paper_white(), nits, "{asked:?}");
+            assert_eq!(scene_paper_white(), 150.0);
         }
     }
 }

@@ -1,20 +1,22 @@
 //! Static TLS of an executable mapped as a DLL.
 //!
+//! Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
+//!
 //! An exe always gets TLS index 0, so title code reaches its thread-local
 //! block as `mov r64, gs:[0x58]` (the thread's TLS array) followed by
 //! `[r64]`, without reading `_tls_index`. Mapped as a DLL, the image gets
-//! another index. Every such load is turned into a call to a thunk that
+//! another index. By default, each load becomes a call to a thunk that
 //! yields `&array[index]` instead, and the image's `_tls_index` (which CRT
 //! code does read, and adds to the array pointer) is set to 0.
 //!
 //! Optional staged transactional optimizations (both **default OFF** `0`):
 //! - `LARP_TLS_ELIDE=1`: elides provably dead MSVC `__dyn_tls_on_demand_init`
 //!   guards (requiring both GPR and arithmetic `EFLAGS` liveness proofs and
-//!   matching CRT `__dyn_tls_init` in the image's TLS callback table).
+//!   matching CRT `__dyn_tls_init` in the image's TLS callback table). The
+//!   verified callback then initializes both title-main and worker threads.
 //! - `LARP_TLS_KEEP_INDEX=1`: keeps `_tls_index` at the OS-assigned `index`
-//!   across all executable sections iff whole-function dataflow proves no TLS
-//!   array base register escapes via copy, spill, or unresolved control flow;
-//!   otherwise rolls back globally to the zero-index plan before committing.
+//!   when all executable sections pass verification. Unproven sites retain
+//!   thunks. A rejected section restores the zero-index plan for the image.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -42,8 +44,12 @@ const THUNK_SIZE: usize = 32;
 const CODE_PAGE: usize = 4096;
 
 /// Arithmetic flags tested/modified by `cmp byte ptr [blk+8], 0`.
-const ARITH_EFLAGS: u32 =
-    RflagsBits::CF | RflagsBits::PF | RflagsBits::AF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+const ARITH_EFLAGS: u32 = RflagsBits::CF
+    | RflagsBits::PF
+    | RflagsBits::AF
+    | RflagsBits::ZF
+    | RflagsBits::SF
+    | RflagsBits::OF;
 
 /// The TLS index the OS gave the title's image (`u32::MAX`: none yet).
 static TITLE_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -51,30 +57,25 @@ static TITLE_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Verified CRT `__dyn_tls_init` callback RVA (`u32::MAX`: none / elision inactive).
 static DYN_TLS_INIT_TARGET_RVA: AtomicU32 = AtomicU32::new(u32::MAX);
 
-/// Default-ON env parser (enabled unless explicitly set to `0`/`false`/`off`/`no`).
-fn env_default_on(name: &str) -> bool {
-    !matches!(
-        std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "false" | "off" | "no")
-    )
-}
-
-/// Whether `LARP_TLS_ELIDE` is enabled (default ON; `=0` disables).
+/// Whether `LARP_TLS_ELIDE` is enabled (opt-in, default OFF; `=1` enables).
 pub(crate) fn elide_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_default_on("LARP_TLS_ELIDE"))
+    *ON.get_or_init(|| env_default_off("LARP_TLS_ELIDE"))
 }
 
-/// Whether `LARP_TLS_KEEP_INDEX` is enabled (default ON; `=0` disables).
+/// Whether `LARP_TLS_KEEP_INDEX` is enabled (opt-in, default OFF; `=1` enables).
 pub(crate) fn keep_index_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_default_on("LARP_TLS_KEEP_INDEX"))
+    *ON.get_or_init(|| env_default_off("LARP_TLS_KEEP_INDEX"))
 }
 
 /// Default-OFF env parser (disabled unless explicitly set to `1`/`true`/`on`/`yes`).
 fn env_default_off(name: &str) -> bool {
     matches!(
-        std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        std::env::var(name)
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
         Some("1" | "true" | "on" | "yes")
     )
 }
@@ -169,10 +170,8 @@ struct PlannedImage {
 
 /// Two-phase transactional planner over private section copies.
 ///
-/// Never mutates live title memory directly. Runs optional elision first, snapshots
-/// post-elide buffers, then attempts `KEEP_INDEX` across ALL sections; if ANY
-/// section fails dataflow verification (e.g., an escaped base register), rolls back
-/// EVERY section cleanly to the zero-index plan before returning.
+/// Runs optional elision first. If any section fails dataflow verification,
+/// discard all keep-index rewrites and use the zero-index plan for the image.
 fn plan_sections_transactional(
     sections: &[SectionInput<'_>],
     thunks: usize,
@@ -190,8 +189,8 @@ fn plan_sections_transactional(
     let mut dyn_tls_init_rva: Option<u32> = None;
 
     // Phase 1A: Stage private copies and optionally apply verified guard elision.
-    let mut staged_after_elide: Vec<Vec<u8>> = Vec::with_capacity(sections.len());
-    let mut elide_skips_per_sec: Vec<Vec<usize>> = Vec::with_capacity(sections.len());
+    let mut final_sections = Vec::with_capacity(sections.len());
+    let mut final_skips = Vec::with_capacity(sections.len());
     for sec in sections {
         let mut buf = sec.bytes.to_vec();
         let skips = if elide_on && !pdata_funcs.is_empty() {
@@ -211,25 +210,28 @@ fn plan_sections_transactional(
         } else {
             Vec::new()
         };
-        staged_after_elide.push(buf);
-        elide_skips_per_sec.push(skips);
+        final_sections.push(buf);
+        final_skips.push(skips);
     }
 
-    // Phase 1B: Attempt KEEP_INDEX across ALL sections on private copies.
+    // Phase 1B: analyze read-only and apply rewrites only after every section
+    // passes. On rejection the post-elision buffers are already the fallback.
     let mut keep_idx_active = keep_idx_on && !pdata_funcs.is_empty();
     let mut keep_idx_stats = KeepIdxStats::default();
-    let mut final_sections = staged_after_elide.clone();
-    let mut final_skips = elide_skips_per_sec.clone();
 
     if keep_idx_active {
-        let mut per_sec_plans: Vec<(Vec<usize>, Vec<ScaledRewrite>, Vec<ZeroIdxRewrite>, KeepIdxStats)> =
-            Vec::with_capacity(sections.len());
+        let mut per_sec_plans: Vec<(
+            Vec<usize>,
+            Vec<ScaledRewrite>,
+            Vec<ZeroIdxRewrite>,
+            KeepIdxStats,
+        )> = Vec::with_capacity(sections.len());
         for (i, sec) in sections.iter().enumerate() {
             match analyze_keep_tls_index(
-                &staged_after_elide[i],
+                &final_sections[i],
                 sec.section_rva,
                 tls_idx_rva,
-                &elide_skips_per_sec[i],
+                &final_skips[i],
                 pdata_funcs,
                 chained_pdata,
                 iat_arity,
@@ -247,7 +249,9 @@ fn plan_sections_transactional(
             }
         }
         if keep_idx_active {
-            for (i, (extra_skips, rewrites, zero_idx_rws, kstats)) in per_sec_plans.into_iter().enumerate() {
+            for (i, (extra_skips, rewrites, zero_idx_rws, kstats)) in
+                per_sec_plans.into_iter().enumerate()
+            {
                 for rw in rewrites {
                     apply_scaled_to_zero_rewrite(&mut final_sections[i], rw);
                 }
@@ -265,12 +269,13 @@ fn plan_sections_transactional(
     // Phase 1C: Apply thunk calls on private staged buffers; fail before any live write.
     let mut patched_thunks = 0usize;
     for (i, sec) in sections.iter().enumerate() {
-        patched_thunks += patch(&mut final_sections[i], sec.start_va, thunks, &final_skips[i])?;
+        patched_thunks += patch(
+            &mut final_sections[i],
+            sec.start_va,
+            thunks,
+            &final_skips[i],
+        )?;
     }
-
-    let recorded_cb = (elide_stats.guards_skipped > 0 || elide_stats.cmp_je_nopped > 0)
-        .then_some(dyn_tls_init_rva)
-        .flatten();
 
     Ok(PlannedImage {
         sections: final_sections,
@@ -278,7 +283,7 @@ fn plan_sections_transactional(
         keep_idx_active,
         elide_stats,
         keep_idx_stats,
-        dyn_tls_init_rva: recorded_cb,
+        dyn_tls_init_rva,
     })
 }
 
@@ -286,7 +291,11 @@ fn plan_sections_transactional(
 fn dirty_page_runs(orig: &[u8], planned: &[u8], page_size: usize) -> Vec<Range<usize>> {
     assert_eq!(orig.len(), planned.len());
     let mut runs: Vec<Range<usize>> = Vec::new();
-    for (page, (before, after)) in orig.chunks(page_size).zip(planned.chunks(page_size)).enumerate() {
+    for (page, (before, after)) in orig
+        .chunks(page_size)
+        .zip(planned.chunks(page_size))
+        .enumerate()
+    {
         if before == after {
             continue;
         }
@@ -332,7 +341,11 @@ unsafe fn commit_dirty_pages<'a>(
                 let old = protect(at, len, PAGE_EXECUTE_READWRITE)?;
                 // SAFETY: writable, quiescent image and a disjoint heap snapshot.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(planned[run.clone()].as_ptr(), at as *mut u8, len);
+                    std::ptr::copy_nonoverlapping(
+                        planned[run.clone()].as_ptr(),
+                        at as *mut u8,
+                        len,
+                    );
                 }
                 committed.push((at, &orig[run], old));
                 protect(at, len, old)?;
@@ -386,9 +399,8 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
     let elide_on = elide_enabled();
     let keep_idx_on = keep_index_enabled();
-    let legacy_47118ed = legacy_47118ed_enabled();
 
-    // Fast path: when both flags are explicitly disabled, preserve exact MT5 behavior.
+    // Fast path: keep Tequila's direct thunk patching when neither optimization is enabled.
     if !elide_on && !keep_idx_on {
         let mut patched = 0;
         for section in info
@@ -418,7 +430,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: see `index_at`; `.data` is writable.
         unsafe { index_at.write(0) };
-        tracing::info!(
+        tracing::debug!(
             index,
             patched,
             "static TLS: redirected (LARP_TLS_ELIDE=0, LARP_TLS_KEEP_INDEX=0)"
@@ -427,6 +439,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     }
 
     // Staged two-phase transactional path when either `LARP_TLS_ELIDE=1` or `LARP_TLS_KEEP_INDEX=1`.
+    let legacy_47118ed = legacy_47118ed_enabled();
     let tls_idx_rva = (index_at as usize).wrapping_sub(base);
     let (pdata_funcs, chained_pdata) = read_pdata_funcs(base, info);
     let exec_sections: Vec<_> = info
@@ -474,14 +487,12 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
 
     // Phase 2: Write only changed pages so the clean image pages stay shared.
     // SAFETY: sections are mapped and quiescent, with owned snapshots and plans.
-    let (dirty_pages, total_pages) = unsafe {
-        commit_dirty_pages(
-            owned_sections
-                .iter()
-                .zip(&planned.sections)
-                .map(|((start_va, _, orig), bytes)| (*start_va, orig.as_slice(), bytes.as_slice())),
-        )?
-    };
+    let (dirty_pages, total_pages) =
+        unsafe {
+            commit_dirty_pages(owned_sections.iter().zip(&planned.sections).map(
+                |((start_va, _, orig), bytes)| (*start_va, orig.as_slice(), bytes.as_slice()),
+            ))?
+        };
 
     if !planned.keep_idx_active {
         // SAFETY: see `index_at`; `.data` is writable.
@@ -494,6 +505,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     tracing::info!(
         index,
         keep_index = planned.keep_idx_active,
+        dyn_tls_init_rva = ?dyn_tls_init_target_rva(),
         remaining_thunks = planned.patched_thunks,
         guards_skipped = planned.elide_stats.guards_skipped,
         slide_inlined = planned.elide_stats.slide_inlined,
@@ -658,7 +670,9 @@ fn has_addr_size_override(code: &[u8], off: usize, len: usize) -> bool {
     for &b in &code[off..end] {
         match b {
             0x67 => return true,
-            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0xF0 | 0xF2 | 0xF3 | 0x40..=0x4F => continue,
+            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0xF0 | 0xF2 | 0xF3 | 0x40..=0x4F => {
+                continue;
+            }
             _ => return false,
         }
     }
@@ -724,7 +738,13 @@ fn match_tls_index_load(
 }
 
 #[inline]
-fn match_tls_block_load(code: &[u8], off: usize, len: usize, arr_reg: u8, idx_reg: u8) -> Option<u8> {
+fn match_tls_block_load(
+    code: &[u8],
+    off: usize,
+    len: usize,
+    arr_reg: u8,
+    idx_reg: u8,
+) -> Option<u8> {
     if len != 4 || off + 4 > code.len() {
         return None;
     }
@@ -927,8 +947,10 @@ fn is_eflags_dead_at(
             if (ins.rflags_read() & live) != 0 {
                 return false;
             }
-            let killed =
-                ins.rflags_written() | ins.rflags_cleared() | ins.rflags_set() | ins.rflags_undefined();
+            let killed = ins.rflags_written()
+                | ins.rflags_cleared()
+                | ins.rflags_set()
+                | ins.rflags_undefined();
             live &= !killed;
             if live == 0 {
                 break;
@@ -1060,6 +1082,25 @@ fn are_regs_dead_at(
     true
 }
 
+/// Tequila sends PROCESS_ATTACH on title-main and THREAD_ATTACH on workers.
+/// Verify the CRT's reason check and its early return, and that the body
+/// overwrites flags and EDX before using either. Only this callback may be
+/// changed to initialize on both attach reasons when we remove lazy guards.
+fn matches_dyn_tls_callback(body: &[u8], cb_rva: usize, tls_idx_rva: usize) -> bool {
+    body.starts_with(&[
+        0x83, 0xFA, 0x02, 0x75, 0x60, // cmp edx, 2; jne ret
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, // save rbx/rdi; sub rsp, 32
+    ]) && body.get(5 + 0x60) == Some(&0xC3)
+        && match_tls_index_load(body, 15, 6, cb_rva, tls_idx_rva) == Some(1)
+        && match_gs_load(body, 21) == Some(0)
+        && body[30..36] == [0x41, 0xB8, 8, 0, 0, 0] // mov r8d, 8
+        && match_tls_block_load(body, 36, 4, 0, 1) == Some(2) // mov rdx, [rax + rcx*8]
+        && body[40..52] == [
+            0x42, 0x80, 0x3C, 0x02, 1, 0x74, 0x2C, // cmp byte [rdx + r8], 1; je done
+            0x42, 0xC6, 0x04, 0x02, 1, // mov byte [rdx + r8], 1
+        ]
+}
+
 /// Elides dead MSVC `__dyn_tls_on_demand_init` guards on a private staged section
 /// buffer, verifying both GPR and arithmetic `EFLAGS` liveness and confirming the
 /// thunk's `jmp __dyn_tls_init` target appears in `tls_callback_rvas`.
@@ -1092,7 +1133,9 @@ fn elide_dyn_tls_guards(
             .try_into()
             .unwrap(),
     ) as isize;
-    let Some(cb_rva_usize) = (section_rva + init_off + DYN_TLS_INIT_SIG.len() + 4).checked_add_signed(jmp_rel) else {
+    let Some(cb_rva_usize) =
+        (section_rva + init_off + DYN_TLS_INIT_SIG.len() + 4).checked_add_signed(jmp_rel)
+    else {
         return (skip_inline, stats, None);
     };
     let Ok(cb_rva) = u32::try_from(cb_rva_usize) else {
@@ -1105,6 +1148,16 @@ fn elide_dyn_tls_guards(
         );
         return (skip_inline, stats, None);
     }
+    let Some(cb_off) = cb_rva_usize.checked_sub(section_rva).filter(|&off| {
+        code.get(off..)
+            .is_some_and(|body| matches_dyn_tls_callback(body, cb_rva_usize, tls_idx_rva))
+    }) else {
+        tracing::warn!(
+            cb_rva,
+            "static TLS: unrecognized CRT attach check; retaining lazy guards"
+        );
+        return (skip_inline, stats, None);
+    };
     let init_rva = (section_rva + init_off) as u64;
 
     // 2. Find unique `.pdata` functions containing a `call __dyn_tls_on_demand_init`.
@@ -1147,7 +1200,8 @@ fn elide_dyn_tls_guards(
         insns.clear();
         addr_to_idx.clear();
 
-        let mut decoder = Decoder::with_ip(64, &code[fb_off..fe_off], fb as u64, DecoderOptions::NONE);
+        let mut decoder =
+            Decoder::with_ip(64, &code[fb_off..fe_off], fb as u64, DecoderOptions::NONE);
         let mut has_indirect_branch = false;
         while decoder.can_decode() {
             let ins = decoder.decode();
@@ -1332,6 +1386,14 @@ fn elide_dyn_tls_guards(
         }
     }
 
+    if stats.guards_skipped == 0 && stats.cmp_je_nopped == 0 {
+        return (skip_inline, stats, None);
+    }
+    // Stage the main-thread initialization with the guards so they commit
+    // or roll back together. TEST DL,3; JP ret skips both detach reasons
+    // (0 and 3 have even parity), falling through on attach (1 and 2).
+    // Keep the original branch displacement and all other callbacks intact.
+    code[cb_off..cb_off + 4].copy_from_slice(&[0xF6, 0xC2, 0x03, 0x7A]);
     skip_inline.sort_unstable();
     (skip_inline, stats, Some(cb_rva))
 }
@@ -1507,8 +1569,10 @@ fn reg_write_kill_mask(r: Register) -> u8 {
 /// `sbb r,r`) whose output does not depend on the input value of `reg`.
 #[inline]
 fn is_self_zero_idiom(ins: &Instruction, reg: u8) -> Option<u8> {
-    if matches!(ins.mnemonic(), Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Sbb)
-        && ins.op_count() == 2
+    if matches!(
+        ins.mnemonic(),
+        Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Sbb
+    ) && ins.op_count() == 2
         && ins.op0_kind() == OpKind::Register
         && ins.op1_kind() == OpKind::Register
         && ins.op0_register() == ins.op1_register()
@@ -1580,7 +1644,12 @@ fn has_unaligned_rip_ref(
             continue;
         }
         let end = (hit_off + 12).min(slice.len());
-        let mut dec = Decoder::with_ip(64, &slice[start..end], (base_rva + start) as u64, DecoderOptions::NONE);
+        let mut dec = Decoder::with_ip(
+            64,
+            &slice[start..end],
+            (base_rva + start) as u64,
+            DecoderOptions::NONE,
+        );
         if dec.can_decode() {
             let ins = dec.decode();
             if !ins.is_invalid()
@@ -1749,7 +1818,13 @@ impl<'a> KeepIdxEnv<'a> {
     }
 
     /// Computes a sound, memoized summary of how `target_rva` treats entry register `reg`.
-    fn callee_reg_effect(&mut self, target_rva: u32, reg: u8, depth: u8, legacy_47118ed: bool) -> CalleeRegEffect {
+    fn callee_reg_effect(
+        &mut self,
+        target_rva: u32,
+        reg: u8,
+        depth: u8,
+        legacy_47118ed: bool,
+    ) -> CalleeRegEffect {
         if let Some(&v) = self.effect_cache.get(&(target_rva, reg)) {
             return v;
         }
@@ -1853,7 +1928,8 @@ impl<'a> KeepIdxEnv<'a> {
                                 if depth == 0 {
                                     return CalleeRegEffect::Reads;
                                 }
-                                match self.callee_reg_effect(callee, reg, depth - 1, legacy_47118ed) {
+                                match self.callee_reg_effect(callee, reg, depth - 1, legacy_47118ed)
+                                {
                                     CalleeRegEffect::Reads => return CalleeRegEffect::Reads,
                                     CalleeRegEffect::UnreadMustKill => break,
                                     CalleeRegEffect::UnreadMayPreserve => idx += 1,
@@ -1883,7 +1959,8 @@ impl<'a> KeepIdxEnv<'a> {
                                 if depth == 0 {
                                     return CalleeRegEffect::Reads;
                                 }
-                                match self.callee_reg_effect(callee, reg, depth - 1, legacy_47118ed) {
+                                match self.callee_reg_effect(callee, reg, depth - 1, legacy_47118ed)
+                                {
                                     CalleeRegEffect::Reads => return CalleeRegEffect::Reads,
                                     CalleeRegEffect::UnreadMustKill => break,
                                     CalleeRegEffect::UnreadMayPreserve => {
@@ -1904,7 +1981,8 @@ impl<'a> KeepIdxEnv<'a> {
                                 if depth == 0 {
                                     return CalleeRegEffect::Reads;
                                 }
-                                match self.callee_reg_effect(callee, reg, depth - 1, legacy_47118ed) {
+                                match self.callee_reg_effect(callee, reg, depth - 1, legacy_47118ed)
+                                {
                                     CalleeRegEffect::Reads => return CalleeRegEffect::Reads,
                                     CalleeRegEffect::UnreadMustKill => idx += 1,
                                     CalleeRegEffect::UnreadMayPreserve => {
@@ -1974,7 +2052,12 @@ fn analyze_keep_tls_index(
     chained_pdata: &HashSet<(u32, u32)>,
     iat_arity: &HashMap<u32, u8>,
     legacy_47118ed: bool,
-) -> Option<(Vec<usize>, Vec<ScaledRewrite>, Vec<ZeroIdxRewrite>, KeepIdxStats)> {
+) -> Option<(
+    Vec<usize>,
+    Vec<ScaledRewrite>,
+    Vec<ZeroIdxRewrite>,
+    KeepIdxStats,
+)> {
     let n = code.len();
     let sec_end_rva = section_rva.checked_add(n)?;
     if sec_end_rva > u32::MAX as usize {
@@ -2094,10 +2177,9 @@ fn analyze_keep_tls_index(
                 }
                 if found_ref {
                     func_sites.entry((fb, fe)).or_default();
-                } else if hits
-                    .iter()
-                    .any(|&h| has_unaligned_rip_ref(fslice, fb as usize, tls_idx_rva, h, &decoded_starts))
-                {
+                } else if hits.iter().any(|&h| {
+                    has_unaligned_rip_ref(fslice, fb as usize, tls_idx_rva, h, &decoded_starts)
+                }) {
                     tracing::warn!(
                         func = format_args!("{:#x}..{:#x}", fb, fe),
                         "keep-index: unaligned _tls_index byte hit in non-site .pdata func; rejecting globally"
@@ -2114,8 +2196,10 @@ fn analyze_keep_tls_index(
     // Collect section-wide direct branch targets from BOTH `.pdata` functions AND non-`.pdata`
     // gaps so Phase 2 detects every cross-unit branch (including gap-to-func and off-boundary
     // targets inside a unit).
-    let mut external_branch_targets_pdata: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    let mut external_branch_targets_gap: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut external_branch_targets_pdata: std::collections::BTreeSet<u64> =
+        std::collections::BTreeSet::new();
+    let mut external_branch_targets_gap: std::collections::BTreeSet<u64> =
+        std::collections::BTreeSet::new();
     for &(fb, fe) in pdata_funcs {
         if (fb as usize) < section_rva || (fe as usize) > sec_end_rva || fe <= fb {
             continue;
@@ -2155,7 +2239,8 @@ fn analyze_keep_tls_index(
             }
             let run_lo = (section_rva + cursor) as u64;
             let run_hi = (section_rva + run_end) as u64;
-            let mut dec = Decoder::with_ip(64, &code[cursor..run_end], run_lo, DecoderOptions::NONE);
+            let mut dec =
+                Decoder::with_ip(64, &code[cursor..run_end], run_lo, DecoderOptions::NONE);
             while dec.can_decode() {
                 let ins = dec.decode();
                 if ins.is_invalid() {
@@ -2429,7 +2514,12 @@ fn analyze_keep_tls_index(
                             };
                             let call_depth = if legacy_47118ed { 3 } else { 8 };
                             if matches!(idx_reg, 0 | 1 | 2 | 8 | 9 | 10 | 11) {
-                                match env.callee_reg_effect(tgt, idx_reg, call_depth, legacy_47118ed) {
+                                match env.callee_reg_effect(
+                                    tgt,
+                                    idx_reg,
+                                    call_depth,
+                                    legacy_47118ed,
+                                ) {
                                     CalleeRegEffect::UnreadMustKill => break,
                                     CalleeRegEffect::UnreadMayPreserve => cur += 1,
                                     CalleeRegEffect::Reads => {
@@ -2462,7 +2552,12 @@ fn analyze_keep_tls_index(
                                 let tgt_dead = u32::try_from(ci.near_branch_target())
                                     .ok()
                                     .is_some_and(|t| {
-                                        let eff = env.callee_reg_effect(t, idx_reg, if legacy_47118ed { 3 } else { 8 }, legacy_47118ed);
+                                        let eff = env.callee_reg_effect(
+                                            t,
+                                            idx_reg,
+                                            if legacy_47118ed { 3 } else { 8 },
+                                            legacy_47118ed,
+                                        );
                                         if !legacy_47118ed && idx_reg == 0 {
                                             eff == CalleeRegEffect::UnreadMustKill
                                         } else {
@@ -2483,7 +2578,12 @@ fn analyze_keep_tls_index(
                                 let tgt_dead = u32::try_from(ci.near_branch_target())
                                     .ok()
                                     .is_some_and(|t| {
-                                        let eff = env.callee_reg_effect(t, idx_reg, if legacy_47118ed { 3 } else { 8 }, legacy_47118ed);
+                                        let eff = env.callee_reg_effect(
+                                            t,
+                                            idx_reg,
+                                            if legacy_47118ed { 3 } else { 8 },
+                                            legacy_47118ed,
+                                        );
                                         if !legacy_47118ed && idx_reg == 0 {
                                             eff == CalleeRegEffect::UnreadMustKill
                                         } else {
@@ -2812,9 +2912,7 @@ fn analyze_keep_tls_index(
                             // Cross-check: every reachable scaled load MUST be verified by Phase 1+2.
                             if !force_zero_pin_unit
                                 && !base_unproven
-                                && !unit_scaled_loads
-                                    .get(&idx)
-                                    .is_some_and(|&(b, _)| b == reg)
+                                && !unit_scaled_loads.get(&idx).is_some_and(|&(b, _)| b == reg)
                             {
                                 tracing::warn!(
                                     unit = format_args!("{:#x}", unit_rva),
@@ -2881,7 +2979,12 @@ fn analyze_keep_tls_index(
                                 let tgt_dead = u32::try_from(ins.near_branch_target())
                                     .ok()
                                     .is_some_and(|t| {
-                                        let eff = env.callee_reg_effect(t, reg, if legacy_47118ed { 3 } else { 8 }, legacy_47118ed);
+                                        let eff = env.callee_reg_effect(
+                                            t,
+                                            reg,
+                                            if legacy_47118ed { 3 } else { 8 },
+                                            legacy_47118ed,
+                                        );
                                         if !legacy_47118ed && reg == 0 {
                                             eff == CalleeRegEffect::UnreadMustKill
                                         } else {
@@ -2902,7 +3005,12 @@ fn analyze_keep_tls_index(
                                 let tgt_dead = u32::try_from(ins.near_branch_target())
                                     .ok()
                                     .is_some_and(|t| {
-                                        let eff = env.callee_reg_effect(t, reg, if legacy_47118ed { 3 } else { 8 }, legacy_47118ed);
+                                        let eff = env.callee_reg_effect(
+                                            t,
+                                            reg,
+                                            if legacy_47118ed { 3 } else { 8 },
+                                            legacy_47118ed,
+                                        );
                                         if !legacy_47118ed && reg == 0 {
                                             eff == CalleeRegEffect::UnreadMustKill
                                         } else {
@@ -3192,7 +3300,13 @@ fn analyze_keep_tls_index(
                         .iter()
                         .any(|&(s, e)| abs_off >= s && abs_off < e);
                     if !covered
-                        && has_unaligned_rip_ref(run_slice, section_rva + cursor, tls_idx_rva, h, &decoded_starts)
+                        && has_unaligned_rip_ref(
+                            run_slice,
+                            section_rva + cursor,
+                            tls_idx_rva,
+                            h,
+                            &decoded_starts,
+                        )
                     {
                         tracing::warn!(
                             at = format_args!("{:#x}", section_rva + abs_off),
@@ -3280,16 +3394,20 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
             std::io::Error::last_os_error()
         );
     }
-    unsafe {
-        FlushInstructionCache(GetCurrentProcess(), block as _, 4096);
-    }
+    // SAFETY: flush the page just populated and made executable.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), block as _, CODE_PAGE) };
     Ok(block as usize)
 }
 
+/// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
+/// title code calls into it for the life of the process (these thunks, and
+/// the blocks of `crate::detour`).
 pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
     near_block(base, size, 4096)
 }
 
+/// `len` writable, zeroed bytes within `rel32` reach of `[base, base +
+/// size)`, leaked like [`near`]'s page.
 pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     if size >= 1 << 30 {
@@ -3348,7 +3466,10 @@ mod tests {
             vec![0..2 * CODE_PAGE, 3 * CODE_PAGE..orig.len()],
         );
         planned[2 * CODE_PAGE] = 4;
-        assert_eq!(dirty_page_runs(&orig, &planned, CODE_PAGE), vec![0..orig.len()]);
+        assert_eq!(
+            dirty_page_runs(&orig, &planned, CODE_PAGE),
+            vec![0..orig.len()]
+        );
     }
 
     #[test]
@@ -3358,9 +3479,8 @@ mod tests {
         };
 
         // SAFETY: reserve five private pages and commit only the first four.
-        let at = unsafe {
-            VirtualAlloc(std::ptr::null(), 5 * CODE_PAGE, MEM_RESERVE, PAGE_READWRITE)
-        };
+        let at =
+            unsafe { VirtualAlloc(std::ptr::null(), 5 * CODE_PAGE, MEM_RESERVE, PAGE_READWRITE) };
         assert!(!at.is_null());
         // SAFETY: the first four pages lie inside the reservation.
         assert_eq!(
@@ -3372,9 +3492,9 @@ mod tests {
         planned[0] = 1;
         planned[2 * CODE_PAGE] = 2;
         // SAFETY: no code runs here, and only committed pages differ.
-        let committed = unsafe {
-            commit_dirty_pages([(at as usize, orig.as_slice(), planned.as_slice())])
-        }.unwrap();
+        let committed =
+            unsafe { commit_dirty_pages([(at as usize, orig.as_slice(), planned.as_slice())]) }
+                .unwrap();
         assert_eq!(committed, (2, 5));
         // SAFETY: the first four committed pages are readable.
         assert_eq!(
@@ -3388,9 +3508,8 @@ mod tests {
         // The last dirty run is reserved, so VirtualProtect fails after two writes.
         planned[4 * CODE_PAGE] = 3;
         // SAFETY: the reserved page cannot be made writable and will not be touched.
-        let failure = unsafe {
-            commit_dirty_pages([(at as usize, orig.as_slice(), planned.as_slice())])
-        };
+        let failure =
+            unsafe { commit_dirty_pages([(at as usize, orig.as_slice(), planned.as_slice())]) };
         assert!(failure.is_err());
         // SAFETY: inspect only the first four committed pages.
         let bytes = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), 4 * CODE_PAGE) };
@@ -3398,13 +3517,16 @@ mod tests {
         for page in [0, 2] {
             let mut info = MEMORY_BASIC_INFORMATION::default();
             // SAFETY: query our mapping with a sized output.
-            assert_ne!(unsafe {
-                VirtualQuery(
-                    at.cast::<u8>().add(page * CODE_PAGE).cast(),
-                    &mut info,
-                    size_of::<MEMORY_BASIC_INFORMATION>(),
-                )
-            }, 0);
+            assert_ne!(
+                unsafe {
+                    VirtualQuery(
+                        at.cast::<u8>().add(page * CODE_PAGE).cast(),
+                        &mut info,
+                        size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                },
+                0
+            );
             assert_eq!(info.Protect, PAGE_EXECUTE_READ);
         }
         // SAFETY: release our reservation after the last read.
@@ -3483,6 +3605,62 @@ mod tests {
     }
 
     #[test]
+    fn elide_initializes_only_on_both_attach_reasons_and_requires_verified_callback() {
+        const BASE: usize = 0x1000;
+        const INDEX: usize = 0x9000;
+        let mut code = vec![
+            0x83, 0xFA, 2, 0x75, 0x60, 0x48, 0x89, 0x5C, 0x24, 8, 0x57, 0x48, 0x83, 0xEC, 0x20,
+        ];
+        emit_mov_r32_rip(&mut code, BASE, 1, INDEX);
+        code.extend(LOAD_RAX);
+        code.extend([
+            0x41, 0xB8, 8, 0, 0, 0, 0x48, 0x8B, 0x14, 0xC8, 0x42, 0x80, 0x3C, 2, 1, 0x74, 0x2C,
+            0x42, 0xC6, 4, 2, 1,
+        ]);
+        code.resize(0x65, 0x90);
+        code.push(0xC3);
+        let init = code.len() as i32;
+        code.extend(DYN_TLS_INIT_SIG);
+        code.extend((-(init + 14)).to_le_bytes());
+        let guard = code.len();
+        // cmp byte [rax+8],0; jne done; call init; done: ret
+        code.extend([0x80, 0xB8, 8, 0, 0, 0, 0, 0x75, 5, 0xE8]);
+        code.extend((init - (code.len() as i32 + 4)).to_le_bytes());
+        code.push(0xC3);
+        let pdata = [((BASE + guard) as u32, (BASE + code.len()) as u32)];
+        let elide = |bytes: &mut [u8], callbacks: &[u32]| {
+            elide_dyn_tls_guards(bytes, BASE, INDEX, 18, callbacks, &pdata)
+        };
+        let callbacks = [BASE as u32];
+        let mut planned = code.clone();
+        let (_, stats, cb) = elide(&mut planned, &callbacks);
+        assert_eq!(cb, Some(BASE as u32));
+        assert_eq!(stats.cmp_je_nopped, 1);
+        let (ins, _) = decode_slice(&planned[..5], 0);
+        assert_eq!(ins[0].mnemonic(), Mnemonic::Test);
+        assert_eq!(ins[0].op0_register(), Register::DL);
+        assert_eq!(ins[1].mnemonic(), Mnemonic::Jp);
+        assert_eq!(ins[1].near_branch_target(), 0x65);
+        for reason in 0u8..=3 {
+            let jumps_to_ret = (reason & ins[0].immediate8()).count_ones() % 2 == 0;
+            assert_eq!(jumps_to_ret, matches!(reason, 0 | 3));
+        }
+        assert_eq!(planned[5..guard], code[5..guard]);
+
+        let mut missing = code.clone();
+        assert_eq!(elide(&mut missing, &[]).2, None);
+        assert_eq!(missing, code);
+        // Unknown callback, wrong return target, or no matching guard.
+        for offset in [0, 0x65, guard] {
+            let mut changed = code.clone();
+            changed[offset] = 0x90;
+            let mut planned = changed.clone();
+            assert_eq!(elide(&mut planned, &callbacks).2, None);
+            assert_eq!(planned, changed);
+        }
+    }
+
+    #[test]
     fn keep_index_rejects_unproven_scaled_load_and_rolls_back_all_sections_transactionally() {
         let tls_idx_rva = 0x9000usize;
         let iat = HashMap::new();
@@ -3508,7 +3686,11 @@ mod tests {
 
         // Alone, Section 1 passes KEEP_INDEX (native scaled, 0 thunks).
         let ok_one = plan_sections_transactional(
-            &[SectionInput { start_va: 0x1_0000_1000, section_rva: 0x1000, bytes: &sec1 }],
+            &[SectionInput {
+                start_va: 0x1_0000_1000,
+                section_rva: 0x1000,
+                bytes: &sec1,
+            }],
             0x1_0001_0000,
             tls_idx_rva,
             5,
@@ -3529,8 +3711,16 @@ mod tests {
         // and roll back Section 1 to the zero-index thunked plan (NO partial commit!).
         let rolled = plan_sections_transactional(
             &[
-                SectionInput { start_va: 0x1_0000_1000, section_rva: 0x1000, bytes: &sec1 },
-                SectionInput { start_va: 0x1_0000_2000, section_rva: 0x2000, bytes: &sec2 },
+                SectionInput {
+                    start_va: 0x1_0000_1000,
+                    section_rva: 0x1000,
+                    bytes: &sec1,
+                },
+                SectionInput {
+                    start_va: 0x1_0000_2000,
+                    section_rva: 0x2000,
+                    bytes: &sec2,
+                },
             ],
             0x1_0001_0000,
             tls_idx_rva,
@@ -3544,9 +3734,18 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(!rolled.keep_idx_active, "unproven base in sec2 must reject KEEP_INDEX globally");
-        assert_eq!(rolled.patched_thunks, 1, "sec1 must be thunked after global rollback");
-        assert_eq!(rolled.sections[0][6], 0xE8, "sec1 must have thunk call, not unpatched native load");
+        assert!(
+            !rolled.keep_idx_active,
+            "unproven base in sec2 must reject KEEP_INDEX globally"
+        );
+        assert_eq!(
+            rolled.patched_thunks, 1,
+            "sec1 must be thunked after global rollback"
+        );
+        assert_eq!(
+            rolled.sections[0][6], 0xE8,
+            "sec1 must have thunk call, not unpatched native load"
+        );
     }
 
     #[test]
@@ -3562,9 +3761,21 @@ mod tests {
         ret_rax.extend_from_slice(&[0x48, 0x8B, 0x14, 0xC8]); // mov rdx, [rax + rcx*8]
         ret_rax.push(0xC3);
         let (skips, rws, zrws, st) = analyze_keep_tls_index(
-            &ret_rax, 0x1000, tls_idx_rva, &[], &[(0x1000, 0x1000 + ret_rax.len() as u32)], &HashSet::new(), &iat, false).expect("ret_in_rax stays conservatively thunked");
+            &ret_rax,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, 0x1000 + ret_rax.len() as u32)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .expect("ret_in_rax stays conservatively thunked");
         assert!(zrws.is_empty());
-        assert!(skips.is_empty(), "site returning live RAX must stay thunked");
+        assert!(
+            skips.is_empty(),
+            "site returning live RAX must stay thunked"
+        );
         assert_eq!(st.scaled_native, 0);
         assert_eq!(rws.len(), 1);
 
@@ -3576,9 +3787,24 @@ mod tests {
         call_rcx.extend_from_slice(&[0xE8, 0x00, 0x01, 0x00, 0x00]); // call unknown
         call_rcx.push(0xC3);
         let (skips, rws, zrws, _) = analyze_keep_tls_index(
-            &call_rcx, 0x1000, tls_idx_rva, &[], &[(0x1000, 0x1000 + call_rcx.len() as u32)], &HashSet::new(), &iat, false).unwrap();
-        assert!(skips.is_empty(), "call with live RCX to unknown callee must stay thunked");
-        assert!(rws.len() == 1 || zrws.len() == 1, "must rewrite scaled load or zero-pin _tls_index");
+            &call_rcx,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, 0x1000 + call_rcx.len() as u32)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
+        assert!(
+            skips.is_empty(),
+            "call with live RCX to unknown callee must stay thunked"
+        );
+        assert!(
+            rws.len() == 1 || zrws.len() == 1,
+            "must rewrite scaled load or zero-pin _tls_index"
+        );
 
         // Regression test: an IN-SECTION callee reading RCX
         // and an IndirectCall with live RCX must BOTH stay conservatively thunked in default mode.
@@ -3597,9 +3823,20 @@ mod tests {
         let helper_end = 0x1000u32 + in_sec_reads.len() as u32;
         let pdata_pair = [(0x1000u32, helper_rva), (helper_rva, helper_end)];
         let (skips_in, rws_in, zrws_in, _) = analyze_keep_tls_index(
-            &in_sec_reads, 0x1000, tls_idx_rva, &[], &pdata_pair, &HashSet::new(), &iat, false
-        ).unwrap();
-        assert!(skips_in.is_empty(), "in-section callee reading live RCX must stay thunked");
+            &in_sec_reads,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &pdata_pair,
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
+        assert!(
+            skips_in.is_empty(),
+            "in-section callee reading live RCX must stay thunked"
+        );
         assert!(rws_in.len() == 1 || zrws_in.len() == 1);
 
         let mut ind_call_rcx = Vec::new();
@@ -3612,9 +3849,20 @@ mod tests {
         ind_call_rcx.extend_from_slice(&[0xFF, 0x52, 0x18]); // call qword ptr [rdx + 0x18]
         ind_call_rcx.push(0xC3);
         let (skips_ic, rws_ic, zrws_ic, _) = analyze_keep_tls_index(
-            &ind_call_rcx, 0x1000, tls_idx_rva, &[], &[(0x1000, 0x1000 + ind_call_rcx.len() as u32)], &HashSet::new(), &iat, false
-        ).unwrap();
-        assert!(skips_ic.is_empty(), "indirect call with live RCX must stay thunked");
+            &ind_call_rcx,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, 0x1000 + ind_call_rcx.len() as u32)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
+        assert!(
+            skips_ic.is_empty(),
+            "indirect call with live RCX must stay thunked"
+        );
         assert!(rws_ic.len() == 1 || zrws_ic.len() == 1);
 
         // 3. Partial 8-bit write (`setne dl`) followed by 64-bit read (`mov [rdi], rdx`):
@@ -3627,9 +3875,21 @@ mod tests {
         upper_leak.extend_from_slice(&[0x48, 0x89, 0x17]); // mov [rdi], rdx
         upper_leak.push(0xC3);
         let (skips, rws, zrws, _) = analyze_keep_tls_index(
-            &upper_leak, 0x1000, tls_idx_rva, &[], &[(0x1000, 0x1000 + upper_leak.len() as u32)], &HashSet::new(), &iat, false).unwrap();
+            &upper_leak,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, 0x1000 + upper_leak.len() as u32)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
         assert!(zrws.is_empty());
-        assert!(skips.is_empty(), "64-bit read after 8-bit write must stay thunked");
+        assert!(
+            skips.is_empty(),
+            "64-bit read after 8-bit write must stay thunked"
+        );
         assert_eq!(rws.len(), 1);
 
         // 4. Non-scaled read of `_tls_index` (`mov eax, [_tls_index]; mov [rdi], eax; ret`) MUST reject globally!
@@ -3638,7 +3898,16 @@ mod tests {
         bad_idx.extend_from_slice(&[0x89, 0x07, 0xC3]); // mov [rdi], eax; ret
         assert!(
             analyze_keep_tls_index(
-                &bad_idx, 0x1000, tls_idx_rva, &[], &[(0x1000, 0x1000 + bad_idx.len() as u32)], &HashSet::new(), &iat, false).is_none(),
+                &bad_idx,
+                0x1000,
+                tls_idx_rva,
+                &[],
+                &[(0x1000, 0x1000 + bad_idx.len() as u32)],
+                &HashSet::new(),
+                &iat,
+                false
+            )
+            .is_none(),
             "non-scaled read of _tls_index must reject KEEP_INDEX globally"
         );
 
@@ -3648,7 +3917,16 @@ mod tests {
         unverified_scaled.extend_from_slice(&[0x48, 0x8B, 0x04, 0xC8, 0xC3]); // mov rax, [rax + rcx*8]; ret
         assert!(
             analyze_keep_tls_index(
-                &unverified_scaled, 0x1000, tls_idx_rva, &[], &[(0x1000, 0x1000 + unverified_scaled.len() as u32)], &HashSet::new(), &iat, false).is_none(),
+                &unverified_scaled,
+                0x1000,
+                tls_idx_rva,
+                &[],
+                &[(0x1000, 0x1000 + unverified_scaled.len() as u32)],
+                &HashSet::new(),
+                &iat,
+                false
+            )
+            .is_none(),
             "scaled load missing _tls_index proof must reject KEEP_INDEX globally"
         );
     }
@@ -3668,9 +3946,22 @@ mod tests {
         byte_lane.extend_from_slice(&[0x19, 0xD2]); // sbb edx, edx (self-zero idiom kills all 8 bytes)
         byte_lane.push(0xCC); // int3 terminal trap
         let (skips, rws, zrws, st) = analyze_keep_tls_index(
-            &byte_lane, 0x1000, tls_idx_rva, &[], &[(0x1000, 0x1000 + byte_lane.len() as u32)], &HashSet::new(), &iat, false).unwrap();
+            &byte_lane,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, 0x1000 + byte_lane.len() as u32)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
         assert!(zrws.is_empty());
-        assert_eq!(skips.len(), 1, "byte-lane + sbb + int3 should unlock as native");
+        assert_eq!(
+            skips.len(),
+            1,
+            "byte-lane + sbb + int3 should unlock as native"
+        );
         assert_eq!(st.scaled_native, 1);
         assert!(rws.is_empty());
 
@@ -3691,10 +3982,22 @@ mod tests {
         two_funcs.extend_from_slice(&[0x8B, 0x01, 0x31, 0xD2, 0xC3]);
         let func_b_end = 0x1000 + two_funcs.len() as u32;
         let (skips, rws, zrws, _) = analyze_keep_tls_index(
-            &two_funcs, 0x1000, tls_idx_rva, &[],
-            &[(0x1000, func_b_rva), (func_b_rva, func_b_end)], &HashSet::new(), &iat, false).unwrap();
+            &two_funcs,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, func_b_rva), (func_b_rva, func_b_end)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
         assert!(zrws.is_empty());
-        assert_eq!(skips.len(), 1, "dead arg reg across proven-unread callee must unlock");
+        assert_eq!(
+            skips.len(),
+            1,
+            "dead arg reg across proven-unread callee must unlock"
+        );
         assert!(rws.is_empty());
 
         // 3. `/GL` LTCG preservation hazard: caller uses `[rdx]` AFTER calling helper that leaves `rdx` intact!
@@ -3713,10 +4016,21 @@ mod tests {
         ltcg.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
         let helper_end = 0x1000 + ltcg.len() as u32;
         let (skips, rws, zrws, _) = analyze_keep_tls_index(
-            &ltcg, 0x1000, tls_idx_rva, &[],
-            &[(0x1000, helper_rva), (helper_rva, helper_end)], &HashSet::new(), &iat, false).unwrap();
+            &ltcg,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, helper_rva), (helper_rva, helper_end)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
         assert!(zrws.is_empty());
-        assert!(skips.is_empty(), "post-call zero-deref via UnreadMayPreserve must keep site thunked");
+        assert!(
+            skips.is_empty(),
+            "post-call zero-deref via UnreadMayPreserve must keep site thunked"
+        );
         assert_eq!(rws.len(), 1, "scaled load must be rewritten to [rdx]");
 
         // 4. Local stack spill (`0x9f6e80` pattern): spilled `rax` -> reloaded into `rcx` -> scaled `[rcx+rax*8]`
@@ -3731,12 +4045,27 @@ mod tests {
         spill.extend_from_slice(&[0x48, 0x8B, 0x04, 0xC1]); // mov rax, [rcx + rax*8]
         spill.push(0xC3);
         let (skips, rws, zrws, _) = analyze_keep_tls_index(
-            &spill, 0x1000, tls_idx_rva, &[], &[(0x1000, 0x1000 + spill.len() as u32)], &HashSet::new(), &iat, false).unwrap();
+            &spill,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, 0x1000 + spill.len() as u32)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
         assert!(zrws.is_empty());
-        assert!(skips.is_empty(), "spilled zero+scaled site must stay thunked");
+        assert!(
+            skips.is_empty(),
+            "spilled zero+scaled site must stay thunked"
+        );
         assert_eq!(rws.len(), 1);
         assert_eq!(rws[0].off, scaled_off);
-        assert_eq!(rws[0].base_reg, 1, "rewrite must use reloaded base RCX, not original RAX");
+        assert_eq!(
+            rws[0].base_reg, 1,
+            "rewrite must use reloaded base RCX, not original RAX"
+        );
         assert_eq!(rws[0].dst_reg, 0);
 
         // 5. `__chkstk` pattern (`0xf9f650`): `rcx` survives `call chkstk` into post-call scaled load!
@@ -3756,11 +4085,26 @@ mod tests {
         chkstk.extend_from_slice(&[0x90, 0xC3]);
         let ck_stub_end = 0x1000 + chkstk.len() as u32;
         let (skips, rws, zrws, _) = analyze_keep_tls_index(
-            &chkstk, 0x1000, tls_idx_rva, &[],
-            &[(0x1000, ck_stub_rva), (ck_stub_rva, ck_stub_end)], &HashSet::new(), &iat, false).unwrap();
+            &chkstk,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, ck_stub_rva), (ck_stub_rva, ck_stub_end)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
         assert!(zrws.is_empty());
-        assert!(skips.is_empty(), "chkstk-preserved mixed site must stay thunked");
-        assert_eq!(rws.len(), 1, "post-chkstk scaled load MUST be rewritten to [rcx]");
+        assert!(
+            skips.is_empty(),
+            "chkstk-preserved mixed site must stay thunked"
+        );
+        assert_eq!(
+            rws.len(),
+            1,
+            "post-chkstk scaled load MUST be rewritten to [rcx]"
+        );
         assert_eq!(rws[0].off, ck_scaled);
         assert_eq!(rws[0].base_reg, 1);
     }
@@ -3773,7 +4117,8 @@ mod tests {
         let mut code = vec![0x90u8; 16];
         // jmp rel32 from IP=0x1008 (next_ip=0x100D) to 0x1004 => rel32 = -9 = 0xFFFF_FFF7
         code[8..13].copy_from_slice(&[0xE9, 0xF7, 0xFF, 0xFF, 0xFF]);
-        let targets = collect_section_branch_targets(&code, 0x1000, &[(0x1000, 0x1008), (0x1008, 0x1010)]);
+        let targets =
+            collect_section_branch_targets(&code, 0x1000, &[(0x1000, 0x1008), (0x1008, 0x1010)]);
         assert!(
             has_interior_target(&targets, 0x1000, 0x1008, None),
             "cross-function jump into (0x1000, 0x1008) must be detected"
@@ -3783,7 +4128,6 @@ mod tests {
             "no interior target inside func2"
         );
     }
-
 
     #[test]
     fn keep_index_zero_pins_switch_hot_cold_and_tail_recursion_counterexamples() {
@@ -3802,9 +4146,25 @@ mod tests {
         sw.extend_from_slice(&[0x4C, 0x8B, 0x0C, 0xC1]); // caseK: mov r9, [rcx + rax*8]
         sw.push(0xC3);
         let (skips, _rws, zrws, _) = analyze_keep_tls_index(
-            &sw, 0x1000, tls_idx_rva, &[], &[(0x1000, 0x1000 + sw.len() as u32)], &HashSet::new(), &iat, false).unwrap();
-        assert!(skips.is_empty(), "switch table must keep gs:[0x58] site thunked");
-        assert_eq!(zrws.len(), 1, "switch table must zero-pin _tls_index so caseK reads [rcx + 0]");
+            &sw,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, 0x1000 + sw.len() as u32)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
+        assert!(
+            skips.is_empty(),
+            "switch table must keep gs:[0x58] site thunked"
+        );
+        assert_eq!(
+            zrws.len(),
+            1,
+            "switch table must zero-pin _tls_index so caseK reads [rcx + 0]"
+        );
 
         // 2. Hot/cold split counterexample:
         //    `mov eax, [_tls_index]; mov rcx, gs:[0x58]; mov rdx, [rcx+rax*8]; jne cold; ret`
@@ -3819,9 +4179,25 @@ mod tests {
         hc.extend_from_slice(&[0x4C, 0x8B, 0x0C, 0xC1, 0xC3]); // cold: mov r9, [rcx + rax*8]; ret
         let cold_end = 0x1000 + hc.len() as u32;
         let (skips, _rws, zrws, _) = analyze_keep_tls_index(
-            &hc, 0x1000, tls_idx_rva, &[], &[(0x1000, cold_rva), (cold_rva, cold_end)], &HashSet::new(), &iat, false).unwrap();
-        assert!(skips.is_empty(), "hot/cold split must force hot site thunked");
-        assert_eq!(zrws.len(), 1, "hot/cold split must zero-pin _tls_index so cold chunk reads [rcx + 0]");
+            &hc,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, cold_rva), (cold_rva, cold_end)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
+        assert!(
+            skips.is_empty(),
+            "hot/cold split must force hot site thunked"
+        );
+        assert_eq!(
+            zrws.len(),
+            1,
+            "hot/cold split must zero-pin _tls_index so cold chunk reads [rcx + 0]"
+        );
         let mut patched = hc.clone();
         apply_zero_idx_rewrite(&mut patched, zrws[0]);
         assert_eq!(&patched[0..6], &[0xB8, 0, 0, 0, 0, 0x90], "mov eax, 0; nop");
@@ -3839,9 +4215,25 @@ mod tests {
         tail_rec.push(0xE9);
         tail_rec.extend_from_slice(&jmp_back.to_le_bytes());
         let (skips, _rws, zrws, _) = analyze_keep_tls_index(
-            &tail_rec, 0x1000, tls_idx_rva, &[], &[(0x1000, 0x1000 + tail_rec.len() as u32)], &HashSet::new(), &iat, false).unwrap();
-        assert!(skips.is_empty(), "self-tail-recursion must NOT leave site native");
-        assert_eq!(zrws.len(), 1, "self-tail-recursion must zero-pin _tls_index load");
+            &tail_rec,
+            0x1000,
+            tls_idx_rva,
+            &[],
+            &[(0x1000, 0x1000 + tail_rec.len() as u32)],
+            &HashSet::new(),
+            &iat,
+            false,
+        )
+        .unwrap();
+        assert!(
+            skips.is_empty(),
+            "self-tail-recursion must NOT leave site native"
+        );
+        assert_eq!(
+            zrws.len(),
+            1,
+            "self-tail-recursion must zero-pin _tls_index load"
+        );
     }
 
     #[test]
@@ -3898,7 +4290,10 @@ mod tests {
             pdata_funcs.len(),
             chained_pdata.len()
         );
-        assert!(chained_pdata.len() >= 515, "expected real PE chained unwind fragments");
+        assert!(
+            chained_pdata.len() >= 515,
+            "expected real PE chained unwind fragments"
+        );
 
         let iat_arity = build_iat_arity_map(&info);
         let exec_bufs: Vec<(usize, usize, Vec<u8>)> = info
@@ -3908,9 +4303,8 @@ mod tests {
             .map(|s| {
                 let mut v = vec![0u8; s.virtual_size as usize];
                 let clen = (s.virtual_size as usize).min(s.file_size as usize);
-                v[..clen].copy_from_slice(
-                    &pe[s.file_offset as usize..s.file_offset as usize + clen],
-                );
+                v[..clen]
+                    .copy_from_slice(&pe[s.file_offset as usize..s.file_offset as usize + clen]);
                 (info.image_base as usize + s.rva as usize, s.rva as usize, v)
             })
             .collect();
@@ -3922,9 +4316,16 @@ mod tests {
                 bytes: v.as_slice(),
             })
             .collect();
-        let thunks_va = (info.image_base as usize) + (info.size_of_image as usize).next_multiple_of(0x10000);
+        let thunks_va =
+            (info.image_base as usize) + (info.size_of_image as usize).next_multiple_of(0x10000);
 
-        for (elide_on, legacy_47118ed) in [(false, false), (true, false), (true, true)] {
+        for (elide_on, keep_idx_on, legacy_47118ed) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let planned = plan_sections_transactional(
                 &inputs,
                 thunks_va,
@@ -3935,7 +4336,7 @@ mod tests {
                 &chained_pdata,
                 &iat_arity,
                 elide_on,
-                true,
+                keep_idx_on,
                 legacy_47118ed,
             )
             .expect("plan_sections_transactional failed");
@@ -3951,7 +4352,22 @@ mod tests {
                 planned.elide_stats.slide_inlined,
                 planned.elide_stats.cmp_je_nopped,
             );
-            assert!(planned.keep_idx_active, "KEEP_INDEX must stay active (elide={elide_on})");
+            assert_eq!(planned.keep_idx_active, keep_idx_on);
+            assert_eq!(planned.dyn_tls_init_rva.is_some(), elide_on);
+            if !keep_idx_on {
+                assert_eq!(planned.keep_idx_stats, KeepIdxStats::default());
+                // With neither optimization, staging must match the direct path exactly.
+                if !elide_on {
+                    let mut count = 0;
+                    for (sec, output) in inputs.iter().zip(&planned.sections) {
+                        let mut direct = sec.bytes.to_vec();
+                        count += patch(&mut direct, sec.start_va, thunks_va, &[]).unwrap();
+                        assert!(direct == *output);
+                    }
+                    assert_eq!(planned.patched_thunks, count);
+                }
+                continue;
+            }
             assert!(planned.keep_idx_stats.scaled_native > 20_000);
             if elide_on && !legacy_47118ed {
                 assert_eq!(
@@ -3960,17 +4376,36 @@ mod tests {
                 );
             }
             if elide_on && legacy_47118ed {
-                assert_eq!(planned.patched_thunks, 21_012, "legacy mode must reproduce 47118ed exactly");
+                assert_eq!(
+                    planned.patched_thunks, 21_012,
+                    "legacy mode must reproduce 47118ed exactly"
+                );
             }
 
             // Verify critical double-indexing traps (`0x9f6f6d` stack spill & `0xf9fa2a` __chkstk)
             // were rewritten to `mov rax, [rcx]; nop` (`48 8B 01 90`) and their source loads thunked (`0xE8`).
             let text_out = &planned.sections[0];
             let sec_rva = inputs[0].section_rva;
-            assert_eq!(text_out[0x9f6f28 - sec_rva], 0xE8, "0x9f6f28 must be thunked");
-            assert_eq!(&text_out[0x9f6f6d - sec_rva..0x9f6f6d - sec_rva + 4], &[0x48, 0x8B, 0x01, 0x90], "0x9f6f6d must be rewritten to mov rax, [rcx]; nop");
-            assert_eq!(text_out[0xf9f9f7 - sec_rva], 0xE8, "0xf9f9f7 must be thunked");
-            assert_eq!(&text_out[0xf9fa2a - sec_rva..0xf9fa2a - sec_rva + 4], &[0x48, 0x8B, 0x01, 0x90], "0xf9fa2a must be rewritten to mov rax, [rcx]; nop");
+            assert_eq!(
+                text_out[0x9f6f28 - sec_rva],
+                0xE8,
+                "0x9f6f28 must be thunked"
+            );
+            assert_eq!(
+                &text_out[0x9f6f6d - sec_rva..0x9f6f6d - sec_rva + 4],
+                &[0x48, 0x8B, 0x01, 0x90],
+                "0x9f6f6d must be rewritten to mov rax, [rcx]; nop"
+            );
+            assert_eq!(
+                text_out[0xf9f9f7 - sec_rva],
+                0xE8,
+                "0xf9f9f7 must be thunked"
+            );
+            assert_eq!(
+                &text_out[0xf9fa2a - sec_rva..0xf9fa2a - sec_rva + 4],
+                &[0x48, 0x8B, 0x01, 0x90],
+                "0xf9fa2a must be rewritten to mov rax, [rcx]; nop"
+            );
         }
     }
 
@@ -4019,10 +4454,16 @@ mod tests {
             &[],
             &pdata,
             &HashSet::new(),
-            &iat, false)
+            &iat,
+            false,
+        )
         .expect("same-unit switch fallthrough must resolve cleanly via zero-pin + thunk");
         assert!(skips.is_empty(), "both S' and S must stay thunked");
-        assert_eq!(zrws.len(), 1, "mov eax, [_tls_index] at case1 must be zero-pinned");
+        assert_eq!(
+            zrws.len(),
+            1,
+            "mov eax, [_tls_index] at case1 must be zero-pinned"
+        );
         let _ = (s_prime_off, l_off);
 
         // Cross-unit PGO-split variant A : fragment A holds `S'; jmp rdx`,
@@ -4040,10 +4481,19 @@ mod tests {
             &[],
             &pdata_split,
             &chained,
-            &iat, false)
+            &iat,
+            false,
+        )
         .expect("chained PGO-split with local S must zero-pin fragment B and thunk S'+S");
-        assert!(skips_b.is_empty(), "both S' and S must stay thunked across chained PGO split");
-        assert_eq!(zrws_b.len(), 1, "fragment B's mov eax, [_tls_index] must be zero-pinned");
+        assert!(
+            skips_b.is_empty(),
+            "both S' and S must stay thunked across chained PGO split"
+        );
+        assert_eq!(
+            zrws_b.len(),
+            1,
+            "fragment B's mov eax, [_tls_index] must be zero-pinned"
+        );
 
         // Cross-unit PGO-split variant B: chained fragment B has `case1: mov r8d, [_tls_index]; mov rdx, [rcx+r8*8]; ret`
         // (non-escaping `r8` index, NO local `gs:[0x58]` site) -> `base_unproven && sites.is_empty()` -> must reject globally (`None`).
@@ -4069,7 +4519,9 @@ mod tests {
             &[],
             &pdata_no_s,
             &chained_no_s,
-            &iat, false);
+            &iat,
+            false,
+        );
         assert!(
             res_no_s.is_none(),
             "chained PGO-split fragment with scaled load and no local gs:[0x58] must reject globally"
@@ -4112,9 +4564,21 @@ mod tests {
             true
         });
         assert_eq!(funcs.len(), 4);
-        assert!(chained.contains(&(0x1000, 0x1100)), "parent of chained child must be marked");
-        assert!(chained.contains(&(0x1200, 0x1280)), "chained cold child must be marked");
-        assert!(!chained.contains(&(0x1300, 0x1350)), "unrelated unchained func stays unmarked");
-        assert!(chained.contains(&(0x1400, 0x1420)), "unreadable unwind_rva conservatively marked");
+        assert!(
+            chained.contains(&(0x1000, 0x1100)),
+            "parent of chained child must be marked"
+        );
+        assert!(
+            chained.contains(&(0x1200, 0x1280)),
+            "chained cold child must be marked"
+        );
+        assert!(
+            !chained.contains(&(0x1300, 0x1350)),
+            "unrelated unchained func stays unmarked"
+        );
+        assert!(
+            chained.contains(&(0x1400, 0x1420)),
+            "unreadable unwind_rva conservatively marked"
+        );
     }
 }

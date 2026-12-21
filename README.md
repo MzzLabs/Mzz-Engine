@@ -1,47 +1,64 @@
-# Mzz Engine 0.0.5 RC2
+# Tequila (`tequila.exe` & `tequila-launcher.exe`)
 
-Mzz Engine adapte **Larp More Better 0.6.3** à Windows x64. Notre objectif est de rendre les trajets urbains plus réguliers et de préserver la disponibilité des textures, des interactions et des ombres. La 0.0.5 est une candidate de qualification. Les mesures en jeu restent à faire.
+**[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-[Protocole et reconstruction](mzz/TRIAL.md) · [Profil Series S](mzz/series-s-005.ini) · [Manifeste du renderer](mzz/VI%20Mzz%20Engine%20005.json) · [Projet amont](https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.6.3)
+**Tequila v0.5.0** is a Windows D3D12 compatibility runtime and custom desktop launcher compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)**, focused on clean visuals, smooth frame pacing, and rock-solid stability across 8 GB to 16 GB+ GPUs and modern multi-core CPUs.
 
-## Correctif d’écran RC2
+> **License & Upstream Attribution (GPL-3.0-or-later)**  
+> Tequila is free and open-source software licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)), built on **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** with selected fixes adapted from **larp-more-better (LMB)** and community contributors (see [ATTRIBUTION.md](ATTRIBUTION.md)).  
+> **No game files, copyrighted assets, or proprietary NVIDIA/AMD/Intel runtime DLLs are distributed in this repository or its releases.**
 
-La sélection d’écran du launcher est appliquée par le runtime au démarrage. La fenêtre est placée avant le passage en plein écran sans bordure. Le journal indique le périphérique Windows effectivement occupé. Si l’écran demandé est déconnecté, le runtime sélectionne l’écran principal. Le même profil Stable et le cache-v06 restent utilisables.
+## Community & Support
 
-## Comparer les versions
+- **Chat, updates & support:** [Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)
+- **Support development:** [Buy Me a Coffee](https://buymeacoffee.com/recompdev)
 
-| Version | Changement | Ce qui reste à vérifier |
-|---|---|---|
-| 0.0.3 | Binaire amont, intégration Mzz, règles locales d’ombres, gestion des profils et des caches | Témoin pour la conduite, les interactions et le rendu |
-| 0.0.4 | Expérience de chevauchement CPU/GPU, analyse des journaux et protocole A/B | Étape de recherche intégrée à la 0.0.5, sans publication intermédiaire |
-| 0.0.5 RC1 | Renderer recompilé, modification de l’ordonnanceur de stockage et collecte des intervalles de présentation | Impact sur les longues images, le chargement du monde et le coût de la collecte |
+---
 
-## Ce qui change dans le moteur
+## What's New in v0.5.0
 
-Dans [DirectStorage](crates/larp-hle/src/modules/dstorage.rs), le worker cherche en une passe la requête prioritaire et la meilleure alternative admissible lorsque la mémoire temporaire est occupée. Auparavant, une requête bloquée pouvait imposer un second parcours des files sous verrou. Le plafond de contournement, le premier transfert surdimensionné, l’ordre de chaque file et les règles de publication des statuts restent en place. Lorsqu’un transfert libère sa mémoire avant le dépôt d’un mip, le verrou est rendu avant le réveil des autres workers. La sélection conserve un candidat supplémentaire lors du premier parcours. Son coût doit aussi être mesuré en l’absence de saturation.
+- **Smoother:** fewer frame hitches (deferred list translation off by default), distant building lights and road textures stream in on time, and the driver shader cache is trimmed while RAM is tight.
+- **Cleaner launcher:** new launcher and in-game overlay design, Unbounded display type, no outlines, new F9 frame-time graph, new background art. F10 now works with the mouse.
+- **Launcher in 14 languages:** pick one in Appearance → Language, or leave it on Auto.
+- **Share settings:** export your graphics and launch options to a file and import a friend's; PS5 Pro preset beside Series S / X.
+- **Visual fixes:** black squares in the sky and with DLSS below Native, flickering textures on RTX 50, moving light on foliage at night, weather stuck on one cycle.
+- **Stability & frame generation:** gym crash/hang fixed, scope/binocular FPS drop fixed, XeSS Frame Generation on NVIDIA and AMD with proper pacing, DLSS 5 no longer paused by the phone, overlay windows no longer taken for the game window.
+- **Lighter on the CPU:** Intel CPUs no longer take thousands of exceptions a second on a console instruction, per-block global table lock, Reflex pacing that follows CPU load, faster audio, V-Cache CCD pinning on dual-CCD Ryzen.
+- **Memory:** VODKA v0.8.0/v0.8.1 VRAM work, smaller RT slabs under 10 GB, idle DLSS/RR/FG buffers released, about thirty shaders tuned.
 
-Le [rapport de stockage](crates/larp-hle/src/modules/dstorage/stats.rs) relève les maxima de temps en file et de publication des statuts, la profondeur par file, les refus d’admission, les lectures terminées, servies par le cache ou en échec. Le [rapport de rendu](crates/larp-gpu/src/host.rs) conserve l’ordre des intervalles avant le tri des percentiles. Les données sont regroupées par fenêtre. Elles ne donnent pas directement le temps d’exécution GPU ou le délai entre la manette et l’écran.
+Full release history: [CHANGELOG.md](CHANGELOG.md).
 
-Le launcher 1.1.47 permet une qualification locale par session. [timeline.py](mzz/timeline.py) sépare les fenêtres sans génération et FSR ×2, écarte les transitions du bilan et signale les blocs incomplets. [trial.py](mzz/trial.py) vérifie le renderer et l’activation du mode de soumission pour les essais contrôlés.
+---
 
-La référence conserve le traducteur, les neuf règles d’ombres et le cache-v06. Le fractionnement SENDPREP reste désactivé pour le premier essai. Les blocs d’ombre résiduels feront l’objet d’une comparaison distincte, shader par shader. Aucun gain de FPS ni disparition des défauts n’est revendiqué à ce stade.
+## Recommended Hardware
 
-## Ce que Mzz a livré dans la 0.0.3
+| Component | Entry (8–10 GB VRAM) | Recommended (12 GB VRAM) | High-End (16 GB+ VRAM) |
+|---|---|---|---|
+| **GPU** | DXR-capable RTX 20/30/40, RX 6000/7000/9000, or Intel Arc | RTX 4070 / 4070 SUPER / RX 7800 XT+ | RTX 4080 / 4090 / 5070 Ti+ |
+| **CPU** | 6C/12T with AVX2 (`x86-64-v3`) | 8C/16T (Ryzen X3D or Intel Hybrid) | 8C–16C X3D / Intel 13th–14th Gen |
+| **RAM** | 16 GB *(disable pipeline RAM retention if tight)* | 32 GB | 32 GB+ |
+| **Storage** | SSD / NVMe SSD | NVMe SSD | PCIe 4.0 NVMe SSD |
+| **OS** | Windows 10/11 64-bit | Windows 11 64-bit, HAGS + VRR | Windows 11 64-bit, HAGS + VRR |
 
-Le paquet Stable utilise le renderer x64 officiel de Larp More Better 0.6.3, vérifié par SHA-256. Les contributions propres à Mzz portent sur les règles de traduction des ombres, la reconstruction du paquet, le lancement et les profils. Les corrections internes livrées avec Larp More Better restent créditées au projet amont.
+---
 
-| Chantier | Travail livré |
-| --- | --- |
-| Ombres locales | Un fichier de règles Mzz sélectionne le mode d’onde `Default` pour neuf signatures de shaders dans le traducteur natif. Un essai isolé a produit un DXIL différent pour chacune de ces signatures. Des carrés restent visibles dans certaines scènes et cinématiques. [Règles d’ombres](mzz/mzz-local-shadows-063.json) |
-| Lancement | Le même runtime fonctionne en ligne de commande et depuis VI Mzz Launcher. Le manifeste identifie le renderer et ses dépendances et permet au launcher de démarrer une copie vérifiée de l’exécutable. Le contrat natif transmet le choix de l’écran et la demande d’arrêt normal. [Manifeste](mzz/VI%20Mzz%20Engine.json) |
-| Caches et données | Les chemins des données utilisateur et du cache `cache-v06` se configurent séparément. La configuration testée place le runtime et ses caches actifs sur le NVMe. La réutilisation dépend de la compatibilité des données avec la chaîne de traduction. [Guide d’installation et de lancement](MZZ-ENGINE.md) |
-| Construction | Le script vérifie les archives amont, le renderer, ses 20 dépendances déclarées et le fichier de règles d’ombres. Il restaure aussi les 36 fichiers de compilation vérifiés nécessaires au contrôle des sources. Le paquet a été assemblé et `cargo check --locked -p larp` a réussi. [Script de reconstruction](mzz/package.py) |
-| Profils | Stable utilise le 1080p et le DLSS Équilibré avec la génération d’images désactivée. Le second profil permet de comparer le FSR ×2 avec la même mise à l’échelle. [Stable](mzz/mzz-003-stable.ini) · [Stable avec FSR ×2](mzz/mzz-003-stable-fsr2x.ini) |
+## Quick Start & Updating
 
-Les premières versions de Mzz ont servi à tester le streaming, l’ordonnancement des workers et la persistance des diagnostics sur une base VODKA. Elles restent dans l’historique. La 0.0.3 établit notre référence sur Larp More Better.
+- **Updating from an earlier Tequila release:** open **`tequila-launcher.exe`** and click the version button at the top right for a 1-click update, or extract **`tequila-win64.zip`** into a fresh folder. Your saves and `settings.ini` are preserved.
+- **Fresh install:** download **`tequila-win64.zip`** from **Releases**, extract it, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes from the **Runtimes** tab.
+- **First launch:** shaders will recompile once due to updated shader passes; subsequent launches are fast.
+- **Mods & advanced tuning:** see [docs/mods.md](docs/mods.md), [docs/frame-warp.md](docs/frame-warp.md), and [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
 
-## Installer ou reconstruire
+---
 
-Pour la 0.0.5, suivre le [guide de qualification](mzz/TRIAL.md). Le [guide du runtime](MZZ-ENGINE.md) décrit la reconstruction du paquet, la restauration des entrées de compilation et le lancement autonome. L’utilisateur fournit ses fichiers de jeu et conserve localement ses sauvegardes et ses caches.
+## Building from Source (Windows x64)
 
-Le projet conserve la licence GPL-3.0-or-later et les crédits des auteurs amont. [Licence](LICENSE) · [Composants tiers](packaging/frontier-launcher/THIRD-PARTY.txt) · [Documentation d’origine de Larp More Better](https://git.gtahub.st/larp-more-better/larp-more-better/src/tag/v0.6.3/README.md)
+Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
+
+```powershell
+$env:TEQUILA_BUILD_ID = "0.5.0"
+$env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
+cargo build --release --locked -p larp --bin tequila
+```
+
+The compiled engine binary is output to `target\release\tequila.exe`.
