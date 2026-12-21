@@ -20560,6 +20560,7 @@ impl Host {
                 Ordering::Release,
             );
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            crate::mzz::startup();
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
             // the render thread. Defaults to borderless fullscreen unless
@@ -21804,6 +21805,23 @@ extern "system" fn window_proc(
 
 /// Private window message posted to the shown window to switch display mode
 /// safely on its own Win32 message-loop thread.
+const WM_MZZ_MOVE: u32 = WM_APP + 0x4D;
+pub(crate) fn mzz_window() -> HWND {
+    HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _)
+}
+pub(crate) fn post_mzz_move() {
+    let hwnd = mzz_window();
+    if !hwnd.0.is_null() {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_MZZ_MOVE, WPARAM(0), LPARAM(0)) };
+    }
+}
+pub(crate) fn mzz_unfit(hwnd: HWND) -> bool {
+    let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if was { switch_borderless(hwnd); }
+    was
+}
+pub(crate) fn mzz_refit(hwnd: HWND) { switch_borderless(hwnd); }
+
 const WM_APP_BORDERLESS: u32 = WM_APP + 0x4C;
 
 /// Display mode requested by settings (`ask_display_mode`): 0 none yet,
@@ -21889,6 +21907,12 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             }
             _ => {}
         }
+    }
+    if message == WM_MZZ_MOVE && shown != 0 && hwnd as usize == shown {
+        let _dpi = PerMonitorDpiAwareness::enter();
+        crate::mzz::apply(HWND(hwnd));
+        bump_display_revision();
+        return true;
     }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {

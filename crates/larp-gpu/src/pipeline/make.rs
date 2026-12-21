@@ -2917,6 +2917,7 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown = None;
         let mut stall = StallWatch::default();
+        let mut last_report = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -2924,6 +2925,10 @@ fn progress() {
             let made = finished.saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
+            if hold && waiting > 0 && last_report.elapsed() >= Duration::from_secs(30) {
+                eprintln!("Mzz startup: ready={made} total={of} pending={waiting}");
+                last_report = Instant::now();
+            }
             // Report once per stall, even with the banner hidden.
             stall.check(waiting, finished, Instant::now(), || report_stall(waiting, finished));
             if waiting == 0 {
@@ -3990,6 +3995,26 @@ struct WorkerPlan {
     spawn: usize,
 }
 
+// Only burst during startup. Preserve the upstream reserve per worker and retirement rules.
+fn mzz_startup(mut plan: WorkerPlan, free: Option<u64>) -> WorkerPlan {
+    if free.is_some() && plan.initial == 6 && plan.spawn == 6 {
+        let (_, fitted) = fit_to_free_ram((plan.steady, 8), free);
+        plan.initial = fitted.max(plan.initial);
+        plan.spawn = plan.initial;
+    }
+    plan
+}
+
+#[test]
+fn mzz_startup_is_bounded() {
+    let base = WorkerPlan { steady: 6, initial: 6, spawn: 6 };
+    assert_eq!(mzz_startup(base, None), base);
+    assert_eq!(mzz_startup(base, Some(9 << 30)), base);
+    assert_eq!(mzz_startup(base, Some(12 << 30)), WorkerPlan { steady: 6, initial: 8, spawn: 8 });
+    let low = WorkerPlan { steady: 3, initial: 3, spawn: 3 };
+    assert_eq!(mzz_startup(low, Some(16 << 30)), low);
+}
+
 fn worker_plan(
     logical: usize,
     ram_gib: Option<u64>,
@@ -4034,7 +4059,15 @@ fn worker_count() -> (WorkerPlan, Option<usize>) {
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
     let amd = larp_shader::emit::host_is_amd();
-    let plan = worker_plan(logical, ram_gib, asked, amd, avail_phys, in_world, recover);
+    let mut plan = worker_plan(logical, ram_gib, asked, amd, avail_phys, in_world, recover);
+    if startup_active() && logical == 12 && !amd && asked.is_none() && !recover
+        && in_world.is_none() && matches!(ram_gib, Some(23..=24))
+        && std::env::current_exe().is_ok_and(|exe| exe.with_file_name("mzz-startup.on").is_file())
+    {
+        plan = mzz_startup(plan, avail_phys);
+    }
+    eprintln!("Mzz pipeline workers: steady={} startup={} logical={} free_mib={:?}",
+        plan.steady, plan.initial, logical, avail_phys.map(|v| v >> 20));
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),

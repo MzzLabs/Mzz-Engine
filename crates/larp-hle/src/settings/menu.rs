@@ -15,7 +15,7 @@ use larp_game::settings::{
     Choice, LIVE_PICTURE, LiveControl, LivePicture, PRESENTATION_SETTINGS, Page,
     PresentationTarget, Setting, Target, When,
 };
-use larp_gpu::dlss;
+use larp_gpu::{dlss, mzz};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone, advisor};
 
 use crate::modules::gameinput::{PadControl, mnk};
@@ -52,6 +52,8 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// A monitor move is applied asynchronously on the window thread.
+const MONITOR_POLL_EVERY: Duration = Duration::from_millis(500);
 /// Bound the wait for neutral input after closing (#1078, @oVolkra's #1118).
 const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
@@ -66,12 +68,13 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PICTURE_PAGE: usize = 0;
-const HDR_FX_PAGE: usize = 1;
-const UNTESTED_PAGE: usize = 2;
-const CONTROLS_PAGE: usize = 3;
-const PAGE_COUNT: usize = 4;
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls"];
+const GENERAL_PAGE: usize = 0;
+const PICTURE_PAGE: usize = 1;
+const HDR_FX_PAGE: usize = 2;
+const UNTESTED_PAGE: usize = 3;
+const CONTROLS_PAGE: usize = 4;
+const PAGE_COUNT: usize = 5;
+const PAGE_NAMES: [&str; PAGE_COUNT] = ["General", "Picture", "HDR & FX", "Untested", "Controls"];
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -206,6 +209,10 @@ pub(super) struct Menu {
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
+    /// Keep monitor IDs stable through an edit even if Windows reorders them.
+    monitor_choices: Vec<String>,
+    monitor_seen: String,
+    monitor_polled: Option<Instant>,
     // Session-only choices have no Target in the settings.ini dispatcher.
     rr_mode: Pick,
     rr_preset: Pick,
@@ -242,6 +249,9 @@ impl Default for Menu {
             cursor: [0; PAGE_COUNT],
             top: [0; PAGE_COUNT],
             edit: None,
+            monitor_choices: Vec::new(),
+            monitor_seen: String::new(),
+            monitor_polled: None,
             rr_mode: None,
             rr_preset: None,
             preview: None,
@@ -262,6 +272,7 @@ impl Default for Menu {
 /// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
 fn picture_page(key: &str) -> usize {
     match key {
+        "display_mode" => GENERAL_PAGE,
         "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
         | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
@@ -275,6 +286,102 @@ fn picture_page(key: &str) -> usize {
 enum Entry {
     Saved(usize),
     Visual(Visual),
+    General(General),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum General {
+    Language,
+    Monitor,
+}
+
+impl General {
+    fn details(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Language => ("Language", "Language used by the runtime overlays."),
+            Self::Monitor => ("Monitor", "Choose the Windows display for the game window."),
+        }
+    }
+
+    fn start(self, menu: &mut Menu) {
+        match self {
+            Self::Language => menu.edit = Some(usize::from(!mzz::french())),
+            Self::Monitor => {
+                menu.monitor_choices = mzz::monitors();
+                if menu.monitor_choices.is_empty() {
+                    menu.note = Some("No Windows displays are available.".into());
+                    return;
+                }
+                let current = mzz::current_monitor();
+                menu.edit = Some(
+                    menu.monitor_choices
+                        .iter()
+                        .position(|id| id.eq_ignore_ascii_case(&current))
+                        .unwrap_or(menu.monitor_choices.len()),
+                );
+            }
+        }
+    }
+
+    fn adjust(self, menu: &mut Menu, edit: usize, act: u32) {
+        if act & (BACK | CONFIRM) != 0 {
+            if act & BACK == 0 {
+                match self {
+                    Self::Language => {
+                        let french = edit == 0;
+                        if french != mzz::french() {
+                            mzz::set_french(french);
+                        }
+                    }
+                    Self::Monitor => {
+                        if let Some(id) = menu.monitor_choices.get(edit)
+                            && !id.eq_ignore_ascii_case(&mzz::current_monitor())
+                        {
+                            mzz::set_monitor(id);
+                        }
+                    }
+                }
+            }
+            menu.edit = None;
+            menu.monitor_choices.clear();
+        } else if act & DIRECTIONS != 0 {
+            let n = match self {
+                Self::Language => 2,
+                Self::Monitor => menu.monitor_choices.len(),
+            };
+            let back = act & (UP | LEFT) != 0;
+            let next = if edit == n {
+                if back { n - 1 } else { 0 }
+            } else {
+                (edit + if back { n - 1 } else { 1 }) % n
+            };
+            menu.edit = Some(next);
+        }
+    }
+
+    fn row(self, menu: &Menu, selected: bool) -> Row {
+        let edit = menu.edit.filter(|_| selected);
+        let text: &str = match self {
+            Self::Language => {
+                if edit.map_or_else(mzz::french, |i| i == 0) { "Français" } else { "English" }
+            }
+            Self::Monitor => {
+                let id = edit
+                    .and_then(|i| menu.monitor_choices.get(i))
+                    .unwrap_or(&menu.monitor_seen);
+                if id.is_empty() { "Unavailable" } else { id }
+            }
+        };
+        let text = if edit.is_some() { format!("< {text} >") } else { text.to_owned() };
+        row(
+            if selected { Band::Selected } else { Band::Plain },
+            vec![
+                span(LABEL_AT, self.details().0, if selected { Tone::Heading } else { Tone::Text }),
+                span(VALUE_AT, text, Tone::Value),
+                span(WHEN_AT, "now", Tone::Now),
+            ],
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -672,9 +779,12 @@ fn cancel_preview(menu: &mut Menu) {
 }
 
 /// Insert session controls beside their related settings without changing
-/// the title's option indices or the four-page navigation model.
+/// the title's option indices or the tab navigation model.
 fn on_page(s: &State, page: usize) -> Vec<Entry> {
     let mut rows = Vec::with_capacity(s.opts.len());
+    if page == GENERAL_PAGE {
+        rows.extend([Entry::General(General::Language), Entry::General(General::Monitor)]);
+    }
     for (i, opt) in s.opts.iter().enumerate() {
         let def = opt.def;
         if def.at_launch() || def.ini_only() {
@@ -898,11 +1008,30 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
-    } else if click::click(s) || fov::mouse(s) || s.menu.limiter_seen != advisor::generation() {
+    } else if click::click(s)
+        || fov::mouse(s)
+        || s.menu.limiter_seen != advisor::generation()
+        || poll_monitor(&mut s.menu, now)
+    {
         // The `Limiter:` row follows the advisor's samples (twice a
         // second at most, only when its text changed).
         show(s);
     }
+    true
+}
+
+fn poll_monitor(menu: &mut Menu, now: Instant) -> bool {
+    if menu.page != GENERAL_PAGE
+        || menu.monitor_polled.is_some_and(|at| now.duration_since(at) < MONITOR_POLL_EVERY)
+    {
+        return false;
+    }
+    menu.monitor_polled = Some(now);
+    let current = mzz::current_monitor();
+    if current == menu.monitor_seen {
+        return false;
+    }
+    menu.monitor_seen = current;
     true
 }
 
@@ -917,6 +1046,8 @@ fn close_with(s: &mut State, sources: u32) {
     mnk::set_capturing_rebind(false);
     s.menu.open = false;
     s.menu.edit = None;
+    s.menu.monitor_choices.clear();
+    s.menu.monitor_polled = None;
     s.menu.rebind = None;
     s.menu.repeat = None;
     s.menu.note = None;
@@ -1170,6 +1301,7 @@ fn act_on(s: &mut State, act: u32) {
     if let Some(e) = s.menu.edit {
         let o = match entry {
             Entry::Visual(v) => return v.adjust(&mut s.menu, e, act),
+            Entry::General(g) => return g.adjust(&mut s.menu, e, act),
             Entry::Saved(o) => o,
         };
         let def = s.opts[o].def;
@@ -1220,6 +1352,7 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         let o = match entry {
+            Entry::General(g) => return g.start(&mut s.menu),
             Entry::Visual(v) => {
                 if let Some((key, _)) = v.locked() {
                     s.menu.note = Some(format!("Fixed by {key} in the environment."));
@@ -1716,6 +1849,7 @@ impl Visual {
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
     let page = s.menu.page;
+    poll_monitor(&mut s.menu, Instant::now());
     s.menu.limiter_seen = advisor::generation();
     let mut previous = s.menu.slider.take();
     if page == CONTROLS_PAGE {
@@ -1729,6 +1863,7 @@ fn show(s: &mut State) {
     rows.push(title_bar(page));
     rows.push(limiter_row());
     let about_page = match page {
+        GENERAL_PAGE => "Language, display, and window mode.",
         PICTURE_PAGE => "Display, performance, upscaling, and world density.",
         HDR_FX_PAGE => "HDR, camera, screen effects, and overlay options.",
         UNTESTED_PAGE => "Read by the title; their effect on this host is not known.",
@@ -1748,6 +1883,10 @@ fn show(s: &mut State) {
             Some(Entry::Saved(o)) => *o,
             Some(Entry::Visual(v)) => {
                 rows.push(v.row(&s.menu, selected));
+                continue;
+            }
+            Some(Entry::General(g)) => {
+                rows.push(g.row(&s.menu, selected));
                 continue;
             }
             None => {
@@ -1841,6 +1980,7 @@ fn show(s: &mut State) {
         ),
         Some(Entry::Saved(i)) => (Some(&s.opts[*i]), None, s.opts[*i].def.about),
         Some(Entry::Visual(v)) => (None, Some(*v), v.details().1),
+        Some(Entry::General(g)) => (None, None, g.details().1),
         None => (None, None, ""),
     };
     let mut about = wrap(description, (COLUMNS - 2) as usize);
@@ -1890,6 +2030,9 @@ fn show(s: &mut State) {
                 (file::when(when), tone, running)
             }
         },
+        None if matches!(list.get(at), Some(Entry::General(_))) => {
+            ("Applies now.".into(), Tone::Now, String::new())
+        }
         None => visual.map_or_else(|| (String::new(), Tone::Dim, String::new()), Visual::inspector),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
@@ -1969,14 +2112,14 @@ mod tests {
     }
 
     #[test]
-    fn picture_and_hdr_fx_partition_the_visible_picture_settings() {
+    fn general_picture_and_hdr_fx_partition_the_visible_picture_settings() {
         let s = menu_with_options();
         let keys = |page| {
             on_page(&s, page)
                 .into_iter()
                 .filter_map(|item| match item {
                     Entry::Saved(i) => Some(s.opts[i].def.key),
-                    Entry::Visual(_) => None,
+                    Entry::General(_) | Entry::Visual(_) => None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -1988,7 +2131,8 @@ mod tests {
         };
         let picture = keys(PICTURE_PAGE);
         let fx = keys(HDR_FX_PAGE);
-        let mut actual = [picture.as_slice(), fx.as_slice()].concat();
+        let general = keys(GENERAL_PAGE);
+        let mut actual = [general.as_slice(), picture.as_slice(), fx.as_slice()].concat();
         let mut expected = visible(Page::Picture);
         actual.sort_unstable();
         expected.sort_unstable();
@@ -1997,7 +2141,8 @@ mod tests {
         assert_eq!(keys(UNTESTED_PAGE), visible(Page::Untested));
         assert!(keys(CONTROLS_PAGE).is_empty());
 
-        assert!(picture.starts_with(&["display_mode", "frame_rate", "upscaler", "upscaler_mode"]));
+        assert_eq!(general, ["display_mode"]);
+        assert!(picture.starts_with(&["frame_rate", "upscaler", "upscaler_mode"]));
         assert!(!picture.iter().any(|key| key.starts_with("hdr")));
         for key in ["ray_reconstruction", "frame_generation", "reflex"] {
             assert!(picture[..VISIBLE].contains(&key), "{key}");
@@ -2014,6 +2159,50 @@ mod tests {
             assert!(fx.contains(&key), "{key}");
         }
         assert_eq!(picture_page("future_picture_option"), PICTURE_PAGE);
+    }
+
+    #[test]
+    fn general_contains_language_monitor_and_the_native_window_mode_control() {
+        let mut s = menu_with_options();
+        assert!(click::apply(&mut s, overlay::MenuHit::Tab(GENERAL_PAGE), click::Press::Left));
+        let entries = on_page(&s, GENERAL_PAGE);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0], Entry::General(General::Language));
+        assert_eq!(entries[1], Entry::General(General::Monitor));
+        let Entry::Saved(window_mode) = entries[2] else { panic!("expected a saved setting") };
+        assert_eq!(s.opts[window_mode].def.target, Target::DisplayMode);
+        assert_eq!(s.opts[window_mode].def.when, When::Now);
+
+        let language = mzz::french();
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, Some(usize::from(!language)));
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.edit, Some(usize::from(language)));
+        act_on(&mut s, BACK);
+        assert_eq!(s.menu.edit, None);
+        assert_eq!(mzz::french(), language);
+        assert!(s.menu.open);
+    }
+
+    #[test]
+    fn monitor_choices_wrap_and_cancel_without_moving_the_window() {
+        let mut s = menu_with_options();
+        s.menu.page = GENERAL_PAGE;
+        act_on(&mut s, DOWN);
+        assert_eq!(s.menu.cursor[GENERAL_PAGE], 1);
+        s.menu.monitor_choices = [r"\\.\DISPLAY1".into(), r"\\.\DISPLAY2".into()].into();
+        // The current display may have disappeared from the list.
+        s.menu.edit = Some(s.menu.monitor_choices.len());
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.edit, Some(1));
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.edit, Some(0));
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.edit, Some(1));
+        act_on(&mut s, BACK);
+        assert_eq!(s.menu.edit, None);
+        assert!(s.menu.monitor_choices.is_empty());
+        assert!(s.menu.open);
     }
 
     fn visual_controls_fit_beside_their_saved_settings() {
@@ -2257,7 +2446,7 @@ mod tests {
 
     #[test]
     fn title_tabs_fit_with_room_between_spans_on_every_page() {
-        let names = ["Picture", "HDR & FX", "Untested", "Controls"];
+        let names = ["General", "Picture", "HDR & FX", "Untested", "Controls"];
         for page in 0..names.len() {
             let title = title_bar(page);
             assert_eq!(title.spans.len(), names.len() + 1);
@@ -2284,20 +2473,20 @@ mod tests {
     #[test]
     fn page_keys_and_arrows_wrap_and_preserve_scroll_positions() {
         let mut s = menu_with_options();
-        assert_eq!(s.menu.page, 0);
-        for page in 0..4 {
+        assert_eq!(s.menu.page, PICTURE_PAGE);
+        for page in [PICTURE_PAGE, HDR_FX_PAGE, UNTESTED_PAGE, CONTROLS_PAGE, GENERAL_PAGE] {
             assert_eq!(s.menu.page, page);
             assert_eq!((s.menu.cursor[page], s.menu.top[page]), (0, 0));
             act_on(&mut s, UP);
-            assert!(s.menu.top[page] > 0);
+            assert_eq!(s.menu.top[page] > 0, page != GENERAL_PAGE);
             act_on(&mut s, NEXT_PAGE);
         }
-        assert_eq!(s.menu.page, 0);
+        assert_eq!(s.menu.page, PICTURE_PAGE);
         let positions = (s.menu.cursor, s.menu.top);
         for (action, order) in [
-            (PREV_PAGE, [3, 2, 1, 0]),
-            (RIGHT, [1, 2, 3, 0]),
-            (LEFT, [3, 2, 1, 0]),
+            (PREV_PAGE, [GENERAL_PAGE, CONTROLS_PAGE, UNTESTED_PAGE, HDR_FX_PAGE, PICTURE_PAGE]),
+            (RIGHT, [HDR_FX_PAGE, UNTESTED_PAGE, CONTROLS_PAGE, GENERAL_PAGE, PICTURE_PAGE]),
+            (LEFT, [GENERAL_PAGE, CONTROLS_PAGE, UNTESTED_PAGE, HDR_FX_PAGE, PICTURE_PAGE]),
         ] {
             for page in order {
                 act_on(&mut s, action);

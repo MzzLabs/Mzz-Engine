@@ -20,6 +20,7 @@ pub mod advisor;
 mod canvas;
 mod font;
 pub mod perf;
+mod mzz_fr;
 mod tequila_perf;
 mod tequila_ui;
 mod theme;
@@ -379,7 +380,7 @@ pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) 
             return layout.slider_column(output.0, output.1, cursor, dragging);
         }
         drop(cached);
-        let model = tequila_ui::MenuModel::from_panel(panel, tequila_ui::TelemetrySnapshot::default())?;
+        let model = tequila_ui::MenuModel::localized(panel, tequila_ui::TelemetrySnapshot::default())?;
         let layout = tequila_ui::MenuLayout::compute(&model, output.0, output.1)?;
         return layout.slider_column(output.0, output.1, cursor, dragging);
     }
@@ -414,7 +415,7 @@ pub fn menu_hit(output: (u32, u32), cursor: [f32; 2]) -> Option<MenuHit> {
         Some((size, layout)) if *size == output => layout.hit_test(output.0, output.1, cursor),
         _ => {
             drop(cached);
-            let model = tequila_ui::MenuModel::from_panel(panel, tequila_ui::TelemetrySnapshot::default())?;
+            let model = tequila_ui::MenuModel::localized(panel, tequila_ui::TelemetrySnapshot::default())?;
             tequila_ui::MenuLayout::compute(&model, output.0, output.1)?.hit_test(output.0, output.1, cursor)
         }
     }?;

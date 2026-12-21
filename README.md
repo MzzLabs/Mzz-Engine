@@ -1,10 +1,22 @@
-# Mzz Engine · Mzz tequila v0.5.1 Lite 1
+# Mzz Engine · VI Mzz Lite 1 R2 · Tequila v0.5.1
 
 **Fork indépendant de [Tequila v0.5.1](https://github.com/recompdev/tequila/releases/tag/v0.5.1) pour Windows x64, maintenu par MzzLabs.** Cette première variante cible les pointes de charge CPU quand une scène demande de nouveaux pipelines graphiques. Elle s’adresse en particulier aux machines à 12 processeurs logiques, comme le Ryzen 5 5500.
 
 [Correctif Mzz](https://github.com/MzzLabs/Mzz-Engine/commit/6171526f0ac7b58dfc56ef4b0b53cb45d366b725) · [Compilation et comparaison](#compiler-et-tester) · [Documentation Tequila](README.tequila.md) · [Crédits](ATTRIBUTION.md) · [Licence](LICENSE)
 
 > **État du 21 décembre 2026** — Compilation Release et vérifications hors jeu réussies. Les gains en conduite et la stabilité en session prolongée restent à mesurer. La branche principale contient le code source. Le jeu, les sauvegardes, les caches et les modules tiers installés séparément ne sont pas distribués ici.
+
+## Lite 1 R2
+
+Dans F10, ouvrez **Général** pour régler la langue des menus (français ou anglais), l’écran Windows et le mode de fenêtre. Le plein écran sans bordure et le mode fenêtré utilisent le mécanisme natif du moteur. La langue du jeu reste indépendante. Le logo VI Mzz Lite apparaît également dans F9 et pendant la préparation des pipelines.
+
+Le launcher peut transmettre le périphérique Windows via `MZZ_MONITOR`. La sélection manuelle réussie et la langue sont conservées dans `mzz-monitor.txt` et `mzz-ui-language.txt` sous `LARP_DATA_DIR`. Le moteur conserve le traducteur et le format du cache de Lite 1. Le changement physique d’écran et le comportement en jeu restent à confirmer en session.
+
+Le correctif R1 est inclus. Il permet une pointe de compilation bornée au démarrage avec `mzz-startup.on` et conserve les optimisations CPU quand le seul module chargé est la radio compatible avec `mods/mzz-radio-cpu.on`. Le module radio est distribué séparément.
+
+### Archive Windows x64
+
+Décompressez l’archive dans un dossier distinct. Le binaire se trouve dans `bin/tequila.exe`. Pour une installation neuve, utilisez le script amont `bin/scripts/get-runtimes.ps1` pour obtenir les dépendances directement auprès des éditeurs avant de sélectionner le moteur dans le launcher. L’archive exclut les DLL propriétaires. Conservez votre installation et vos données précédentes jusqu’à validation de la nouvelle version.
 
 ## Ce que change Lite 1
 
@@ -35,9 +47,9 @@ Sous Windows x64, prévoir Rust via rustup, les outils de compilation MSVC, le S
 
 ```powershell
 cargo check --locked -p larp
-cargo test --locked -p larp-gpu --lib -- mzz_preserves pipeline::make::tests mips:: --test-threads=3
-cargo test --locked -p larp-hle --lib dstorage:: -- --test-threads=3
-$env:TEQUILA_BUILD_ID = "0.5.1-lite1"
+cargo test --locked -p larp-gpu --lib -- mzz:: overlay::tequila_ui:: overlay::tequila_perf:: mzz_preserves pipeline::make::tests mips:: --test-threads=3
+cargo test --locked -p larp-hle --lib -- settings::menu:: dstorage:: --test-threads=3
+$env:TEQUILA_BUILD_ID = "0.5.1-lite1-r2"
 cargo build --release --locked -p larp --bin tequila
 .\target\release\tequila.exe --version
 ```

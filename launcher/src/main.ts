@@ -726,7 +726,7 @@ function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
       return ready
-        ? `TEQUILA v${boot?.appVersion ?? ''} · Quick settings save automatically and apply when the game starts.`
+        ? `VI MZZ LITE 1 R2 · Quick settings save automatically and apply when the game starts.`
         : 'Two steps: point TEQUILA at the game and at tequila.exe. Everything else is set up for you.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
@@ -1289,7 +1289,7 @@ function renderQuickGraphicsInner(): string {
       )}
       <div class="quick-item quick-item-engine">
         <div class="quick-copy">
-          <span class="quick-label">Tequila Engine Optimizations</span>
+          <span class="quick-label">VI Mzz Engine</span>
           <small class="quick-hint">Hybrid P/E-core scheduling · Zero-freeze RR · RAM PSO cache · Fat LTO AVX2</small>
         </div>
         <div class="quick-pair">
@@ -2395,7 +2395,7 @@ function drawSettingsTabContent(): void {
       </div>
       <div class="adv-section about-section" id="about-tequila">
         <h3 class="adv-section-title">About</h3>
-        <p class="about-line">Tequila v${esc(boot?.appVersion || '0.4.2')}</p>
+        <p class="about-line">VI Mzz Lite 1 R2 · Tequila v${esc(boot?.appVersion || '0.5.1')}</p>
         <p class="about-credit">Fork of VODKA (skuza-oss/vodka). Includes ports from larp-more-better and LarpCity. Licensed under GPL-3.0-or-later.</p>
       </div>`
     updateChrome()
@@ -5062,9 +5062,9 @@ function mountShell(): void {
     <div class="app-frame teq-shell" id="app-frame" data-tab="${tab}">
       <header class="top-nav" data-tauri-drag-region>
         <div class="top-nav-brand" data-tauri-drag-region>
-          <button type="button" class="brand-home" data-tab="Play" title="Tequila — Home">
-            <img class="brand-logo-img" src="${tequilaLogoUrl}" alt="Tequila" draggable="false" />
-            <span class="brand-logo-fallback">Tequila</span>
+          <button type="button" class="brand-home" data-tab="Play" title="VI Mzz Lite — Home">
+            <img class="brand-logo-img" src="${tequilaLogoUrl}" alt="VI Mzz Lite" draggable="false" />
+            <span class="brand-logo-fallback">VI Mzz Lite</span>
           </button>
         </div>
 
@@ -5106,14 +5106,14 @@ function mountShell(): void {
         <div class="teq-cinema-stage" style="background-image:url('${cinemaStageUrl}')" aria-hidden="true"></div>
         <main class="canvas" id="canvas">
           <div class="canvas-inner">
-            <section class="teq-hero" id="teq-hero" aria-label="Tequila Command Center">
+            <section class="teq-hero" id="teq-hero" aria-label="VI Mzz Lite">
               <div class="teq-hero-bg" style="background-image:url('${cinemaStageUrl}')" aria-hidden="true"></div>
               <div class="teq-hero-scrim" aria-hidden="true"></div>
               <div class="teq-hero-content">
                 <div class="teq-hero-left">
                   <div class="teq-hero-brand">
-                    <img class="teq-hero-logo" src="${tequilaLogoUrl}" alt="Tequila" draggable="false" />
-                    <span class="teq-hero-fallback">Tequila</span>
+                    <img class="teq-hero-logo" src="${tequilaLogoUrl}" alt="VI Mzz Lite" draggable="false" />
+                    <span class="teq-hero-fallback">VI Mzz Lite</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>

@@ -260,13 +260,23 @@ pub fn load_mods() {
         return;
     }
     let mut loaded = 0usize;
+    let mut radio = false;
     load_from(&mod_dirs(), load_library, |event| {
         if matches!(event, ModEvent::Loaded(_) | ModEvent::LeftToHost { .. }) {
             loaded += 1;
+            radio = matches!(&event, ModEvent::Loaded(path)
+                if path.file_name().is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new("vi_radio.asi")))
+                && path.with_file_name("mzz-radio-cpu.on").is_file());
         }
         report(event);
     });
     if loaded > 0 {
+        let keep = std::env::var("LARP_MODS_KEEP_JOB_HOOKS").ok();
+        let only = std::env::var("LARP_MODS_DISABLE_JOB_HOOKS").ok();
+        if mzz_radio_only(loaded, radio, keep.is_some() || only.is_some()) {
+            eprintln!("Mzz: vi_radio.asi alone, job hooks retain engine defaults (mzz-radio-cpu.on)");
+            return;
+        }
         let off = quiet_job_hooks(
             |key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()),
             std::env::var("LARP_MODS_KEEP_JOB_HOOKS").ok().as_deref(),
@@ -278,6 +288,18 @@ pub fn load_mods() {
             unsafe { std::env::set_var(key, "0") };
         }
     }
+}
+
+fn mzz_radio_only(count: usize, opted_in: bool, manual: bool) -> bool {
+    count == 1 && opted_in && !manual
+}
+
+#[test]
+fn mzz_radio_is_opt_in_and_respects_other_mods() {
+    assert!(mzz_radio_only(1, true, false));
+    assert!(!mzz_radio_only(2, true, false));
+    assert!(!mzz_radio_only(1, false, false));
+    assert!(!mzz_radio_only(1, true, true));
 }
 
 /// The job-system hooks (from larp-more-better) that clash with most ASI

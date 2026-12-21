@@ -185,6 +185,8 @@ pub(crate) fn replay(device: &ID3D12Device) -> usize {
 /// Runs `f` holding the list's file lock, shared by every process that
 /// writes this folder's list (a game and an offline precompile alike).
 pub(super) fn with_list_lock<T>(dir: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    // A cold launch can register roots before the first pipeline blob creates its parent.
+    std::fs::create_dir_all(dir)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -349,6 +351,17 @@ mod tests {
         assert_eq!(parse(b"VICROOT2\x01\0\0\0a"), (Vec::new(), 0));
         assert_eq!(parse(b""), (Vec::new(), 0));
         assert_eq!(parse(TAG), (Vec::new(), TAG.len()));
+    }
+
+    #[test]
+    fn mzz_first_start_creates_missing_pipeline_folder() {
+        let base = fixture("cold");
+        let dir = base.join("pipelines");
+        let (reg, refused) = Registry::<u32>::listed(Some(&dir), |_| Ok(1));
+        assert_eq!(refused, 0);
+        assert!(reg.dir.is_some());
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), TAG.as_slice());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

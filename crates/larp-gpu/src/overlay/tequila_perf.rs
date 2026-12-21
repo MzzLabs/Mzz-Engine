@@ -29,10 +29,10 @@ use super::theme::{GlassTheme, blend, rgba};
 use crate::framewarp::{OverlayStats as FrameWarpStats, WarpState};
 use crate::hostmem::Pool;
 
-/// Embedded high-DPI Chrome Tequila script logo (`320×156` premultiplied RGBA,
+/// Embedded high-DPI VI Mzz Lite logo (`480×173` premultiplied RGBA,
 /// zlib-compressed from `launcher/src/assets/tequila-logo.png`).
-const TEQUILA_LOGO_W: u32 = 320;
-const TEQUILA_LOGO_H: u32 = 156;
+const TEQUILA_LOGO_W: u32 = 480;
+const TEQUILA_LOGO_H: u32 = 173;
 static TEQUILA_LOGO_ZLIB: &[u8] = include_bytes!("tequila_logo.rgba.zlib");
 
 fn tequila_logo_pixels() -> &'static [[u8; 4]] {
@@ -1217,7 +1217,9 @@ fn paint_hero(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Glas
     let (_, mh) = Canvas::measure_text(FontStyle::Numeric, ms_font, &ms_txt);
     let cap_font = if full { 9.5 } else { 8.5 } * s;
     let cap = match snap.jitter_ms {
+        Some(j) if full && crate::mzz::french() => draw_text!("±{j:.1} ms écart"),
         Some(j) if full => draw_text!("\u{00B1}{j:.1} ms jitter"),
+        _ if crate::mzz::french() => draw_text!("par image"),
         _ => draw_text!("frame time"),
     };
     let (_, ch) = Canvas::measure_text(FontStyle::Ui, cap_font, &cap);
@@ -1324,7 +1326,7 @@ fn paint_lows(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Glas
     let longest = valid(snap.longest_ms).map_or_else(|| draw_text!("--"), |ms| draw_text!("{} ms", fmt_ms(ms)));
     paint_stat(c, r.x, r.y, s, "1% low", &fps_of(snap.low_1pct_ms), theme, true);
     paint_stat(c, r.x + col, r.y, s, "0.1% low", &fps_of(snap.low_01pct_ms), theme, true);
-    paint_stat(c, r.x + 2.0 * col, r.y, s, "Longest frame", &longest, theme, true);
+    paint_stat(c, r.x + 2.0 * col, r.y, s, if crate::mzz::french() {"Image la plus lente"}else{"Longest frame"}, &longest, theme, true);
 }
 
 fn paint_simple_trio(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
@@ -1351,7 +1353,16 @@ fn severity_rgb(sev: LimiterSeverity, theme: &GlassTheme) -> [u8; 3] {
     }
 }
 
-fn tag_title(tag: &str) -> DrawText {
+fn tag_title(tag: &str) -> DrawText { localized_tag(tag, crate::mzz::french()) }
+fn localized_tag(tag: &str, fr: bool) -> DrawText {
+    if fr {
+        let t=match tag {
+            "VRAM FULL"=>"VRAM saturée","SHARED FULL"=>"RAM saturée","LOW MEMORY"=>"Mémoire basse",
+            "SHADERS"=>"Shaders","FPS CAP"=>"Limite FPS","GPU BOUND"=>"Limite GPU",
+            "CPU BOUND"=>"Limite CPU","LIVE"=>"Direct",other=>other,
+        };
+        return draw_text!("{t}");
+    }
     // "GPU BOUND" -> "GPU bound": keep acronyms, soften the shouting.
     const KEEP: [&str; 9] = ["GPU", "CPU", "VRAM", "RAM", "FPS", "PSO", "LIVE", "FG", "RR"];
     let mut out = DrawText::default();
@@ -1442,7 +1453,7 @@ fn paint_meters(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Gl
     let rows: [(&str, (Option<f32>, DrawText)); 4] = [
         ("GPU", pct(snap.gpu_busy_pct)),
         ("CPU", pct(snap.cpu_game_pct)),
-        ("Busiest thread", pct(snap.cpu_busiest_pct)),
+        (if crate::mzz::french() {"Thread le plus actif"}else{"Busiest thread"}, pct(snap.cpu_busiest_pct)),
         ("RAM", ram),
     ];
     let row_h = 15.0 * s;
@@ -1525,7 +1536,7 @@ fn paint_vram(c: &mut Canvas, r: Rect, s: f32, vram: &VramInfo, theme: &GlassThe
     if vram_has_shared(vram) {
         let cy = top + vram_rows(vram) as f32 * 15.0 * s + 8.0 * s;
         let value = draw_text!("{:.1} GB", gb(vram.shared_used_bytes));
-        label_value(c, r.x, r.right(), cy, s, "Spilled to system RAM", &value, p.fg_muted, p.warn);
+        label_value(c, r.x, r.right(), cy, s, if crate::mzz::french() {"Déport en RAM"}else{"Spilled to system RAM"}, &value, p.fg_muted, p.warn);
     }
 }
 
@@ -1680,6 +1691,7 @@ struct PipelineBackdropEntry {
     canvas_h: u32,
     scale_bits: u32,
     has_pressure: bool,
+    fr: bool,
     theme_name: &'static str,
     canvas: Canvas,
 }
@@ -1724,7 +1736,7 @@ pub(crate) fn render_pipeline_progress_for_output(
     let x = shell.x + s(14.0);
     let w = shell.w - s(28.0);
     let title_cy = shell.y + s(11.0 + 8.0);
-    let title = "Compiling shaders";
+    let title = if crate::mzz::french() {"Compilation des shaders"} else {"Compiling shaders"};
     let title_font = s(11.5);
 
     // 1. Reuse or paint the static shell, logo and title.
@@ -1737,7 +1749,7 @@ pub(crate) fn render_pipeline_progress_for_output(
                     && e.canvas_h == canvas_h
                     && e.scale_bits == scale_bits
                     && e.has_pressure == has_pressure
-                    && e.theme_name == theme_name
+                    && e.fr == crate::mzz::french() && e.theme_name == theme_name
             })
             .map(|e| e.canvas.clone())
     }
@@ -1761,6 +1773,7 @@ pub(crate) fn render_pipeline_progress_for_output(
             canvas_h,
             scale_bits,
             has_pressure,
+            fr: crate::mzz::french(),
             theme_name,
             canvas: c.clone(),
         });
@@ -1796,7 +1809,7 @@ pub(crate) fn render_pipeline_progress_for_output(
 
     // 4. Count, then the memory note when workers are throttled.
     let count_cy = bar.bottom() + s(8.0 + 6.5);
-    let count_txt = draw_text!("{} of {} pipelines ready", fmt_count(prog.made), fmt_count(prog.total));
+    let count_txt = if crate::mzz::french() {draw_text!("{} / {} pipelines prêts",fmt_count(prog.made),fmt_count(prog.total))} else {draw_text!("{} of {} pipelines ready", fmt_count(prog.made), fmt_count(prog.total))};
     let cf = s(10.0);
     canvas.draw_text(
         x,
@@ -2007,8 +2020,9 @@ mod tests {
             "Low virtual memory (1.4 GB RAM + page file left)"
         );
         assert_eq!(sentence_case("GPU SHARED MEMORY NEARLY FULL"), "GPU shared memory nearly full");
-        assert_eq!(&*tag_title("GPU BOUND"), "GPU bound");
-        assert_eq!(&*tag_title("LOW MEMORY"), "Low memory");
+        assert_eq!(&*localized_tag("GPU BOUND", false), "GPU bound");
+        assert_eq!(&*localized_tag("GPU BOUND", true), "Limite GPU");
+        assert_eq!(&*localized_tag("LOW MEMORY", false), "Low memory");
     }
 
     fn synthetic_frametimes(n: usize) -> Vec<f32> {

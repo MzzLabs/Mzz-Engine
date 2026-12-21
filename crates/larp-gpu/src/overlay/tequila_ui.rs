@@ -23,10 +23,10 @@ use super::canvas::{Canvas, FontStyle, Rect, TextAlign};
 use super::theme::{GlassTheme, blend, glass_theme, metrics, rgba};
 use super::{Band, Panel, Place, Row, Span, Tone};
 
-/// Embedded high-DPI chrome Tequila script logo (`320×156` premultiplied RGBA,
+/// Embedded high-DPI VI Mzz Lite logo (`480×173` premultiplied RGBA,
 /// zlib-compressed from `launcher/src/assets/tequila-logo.png`).
-const TEQUILA_LOGO_W: u32 = 320;
-const TEQUILA_LOGO_H: u32 = 156;
+const TEQUILA_LOGO_W: u32 = 480;
+const TEQUILA_LOGO_H: u32 = 173;
 static TEQUILA_LOGO_ZLIB: &[u8] = include_bytes!("tequila_logo.rgba.zlib");
 
 fn tequila_logo_pixels() -> &'static [[u8; 4]] {
@@ -439,6 +439,34 @@ impl MenuModel {
             hints,
             telemetry,
         })
+    }
+
+    pub(crate) fn localized(panel:&Panel, telemetry:TelemetrySnapshot)->Option<Self>{
+        let mut model=Self::from_panel(panel,telemetry)?;
+        if crate::mzz::french() {model.french();}
+        Some(model)
+    }
+
+    fn french(&mut self){
+        use super::mzz_fr::translate;
+        for t in &mut self.tabs {*t=translate(t);}
+        for t in [&mut self.page_subtitle,&mut self.selected_about,&mut self.selected_effect] {*t=translate(t);}
+        for row in &mut self.rows{
+            row.label=translate(&row.label);
+            match &mut row.control{
+                RowControl::Choice{value} | RowControl::SegmentedEdit{value} | RowControl::EnvLocked{value}
+                | RowControl::RebindListening{prompt:value} | RowControl::Slider{value_text:value,..}=>*value=translate(value),
+                RowControl::Toggle{..}=>{}
+            }
+        }
+        for hint in &mut self.hints{
+            hint.action=translate(&hint.action);
+            hint.key=match hint.key.as_str(){
+                "Arrows / D-Pad"=>"Flèches / Croix","Enter / A"=>"Entrée / A","Esc / B"=>"Échap / B",
+                "Key / Mouse"=>"Touche / Souris","Left/Right"=>"Gauche/Droite","Down"=>"Bas","Del"=>"Suppr",
+                _=>continue
+            }.into();
+        }
     }
 
     pub(crate) fn selected_row(&self) -> Option<&MenuRowView> {
@@ -951,6 +979,7 @@ pub(crate) fn render_menu(
 // Repeated telemetry refreshes can reuse the parsed panel and its hit boxes.
 // Panel equality includes every span, tone and band (including restart notices).
 struct LiveMenu {
+    fr: bool,
     source: Panel,
     size: (u32, u32),
     model: MenuModel,
@@ -968,16 +997,16 @@ fn render_live_menu(
         static LAST: std::cell::RefCell<Option<LiveMenu>> = const { std::cell::RefCell::new(None) };
     }
     LAST.with_borrow_mut(|slot| {
-        if let Some(last) = slot.as_mut().filter(|last| last.source == *panel) {
+        if let Some(last) = slot.as_mut().filter(|last| last.fr == crate::mzz::french() && last.source == *panel) {
             if last.size != (w, h) {
                 last.layout = MenuLayout::compute(&last.model, w, h)?;
                 last.size = (w, h);
             }
             last.model.telemetry = telemetry;
         } else {
-            let model = MenuModel::from_panel(panel, telemetry)?;
+            let model = MenuModel::localized(panel, telemetry)?;
             let layout = MenuLayout::compute(&model, w, h)?;
-            *slot = Some(LiveMenu { source: panel.clone(), size: (w, h), model, layout });
+            *slot = Some(LiveMenu { fr: crate::mzz::french(), source: panel.clone(), size: (w, h), model, layout });
         }
         let last = slot.as_ref()?;
         Some((paint_menu(&last.model, &last.layout, theme), last.layout.clone()))
@@ -1008,13 +1037,16 @@ fn paint_menu(model: &MenuModel, layout: &MenuLayout, theme: &GlassTheme) -> Can
     canvas
 }
 
+fn ui<'a>(en:&'a str, fr:&'a str)->&'a str{if crate::mzz::french(){fr}else{en}}
+fn message(text:&str)->String{if crate::mzz::french(){super::mzz_fr::translate(text)}else{text.to_owned()}}
+
 fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, theme: &GlassTheme) {
     let s = layout.scale;
     let p = &theme.palette;
     let cy = layout.header.center_y() + 1.0 * s;
 
-    // Chrome Tequila script logo.
-    let logo_h = 40.0 * s;
+    // VI Mzz Lite logo.
+    let logo_h = 42.0 * s;
     let logo_w = logo_h * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
     let logo_rect = Rect::new(layout.shell.x + 22.0 * s, cy - logo_h * 0.5, logo_w, logo_h);
     canvas.draw_premul_rgba_bilinear(logo_rect, TEQUILA_LOGO_W, TEQUILA_LOGO_H, tequila_logo_pixels());
@@ -1063,8 +1095,8 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
             canvas.draw_text(unit_x - 5.0 * s, fps_y, FontStyle::Numeric, fps_font, rgba(p.fg, 255), TextAlign::Right, &fps_txt);
         }
         _ => {
-            let (_, th) = Canvas::measure_text(FontStyle::UiSemi, 12.0 * s, "Settings");
-            canvas.draw_text(right, cy - th * 0.5, FontStyle::UiSemi, 12.0 * s, rgba(p.fg_muted, 240), TextAlign::Right, "Settings");
+            let (_, th) = Canvas::measure_text(FontStyle::UiSemi, 12.0 * s, ui("Settings", "Paramètres"));
+            canvas.draw_text(right, cy - th * 0.5, FontStyle::UiSemi, 12.0 * s, rgba(p.fg_muted, 240), TextAlign::Right, ui("Settings", "Paramètres"));
         }
     }
 }
@@ -1244,7 +1276,7 @@ fn paint_settings_card(
         .tabs
         .get(model.active_tab)
         .map_or("SETTINGS", String::as_str);
-    let title_upper = active_name.to_ascii_uppercase();
+    let title_upper = active_name.to_uppercase();
     let head_font = 11.5 * s;
     let sub_font = 12.0 * s;
     let (_, hh) = Canvas::measure_text(FontStyle::UiBold, head_font, &title_upper);
@@ -1358,7 +1390,7 @@ fn paint_settings_card(
             RowControl::Toggle { on, is_default } => {
                 if let Some(sw_rect) = layout.toggle_rects.get(i).and_then(|o| *o) {
                     canvas.draw_pill_switch(sw_rect, *on, row.selected, theme);
-                    let state_txt = if *on { "ON" } else { "OFF" };
+                    let state_txt = if *on { ui("ON","OUI") } else { ui("OFF","NON") };
                     let state_rgb = if *on {
                         if theme.is_light { p.ok } else { p.fg }
                     } else {
@@ -1376,7 +1408,7 @@ fn paint_settings_card(
                         state_txt,
                     );
                     if *is_default {
-                        let def_txt = "default";
+                        let def_txt = ui("default", "défaut");
                         let (_, dh) = Canvas::measure_text(FontStyle::Ui, 11.0 * s, def_txt);
                         canvas.draw_text(
                             st_x - 8.0 * s,
@@ -1425,7 +1457,7 @@ fn paint_settings_card(
                         rr.h * 0.5,
                         super::tequila_perf::faded(if *reset_enabled { theme.border_card } else { theme.divider }, 0.6),
                     );
-                    let (_, rh) = Canvas::measure_text(FontStyle::UiSemi, 11.0 * s, "Reset");
+                    let (_, rh) = Canvas::measure_text(FontStyle::UiSemi, 11.0 * s, ui("Reset", "RàZ"));
                     canvas.draw_text(
                         rr.x + rr.w * 0.5,
                         rr.center_y() - rh * 0.5,
@@ -1433,7 +1465,7 @@ fn paint_settings_card(
                         11.0 * s,
                         rgba(if *reset_enabled { p.fg } else { p.fg_subtle }, 240),
                         TextAlign::Center,
-                        "Reset",
+                        ui("Reset", "RàZ"),
                     );
                 }
             }
@@ -1563,6 +1595,9 @@ fn paint_settings_card(
         // Right-aligned timing micro-badge (`now`, `resets`, `next start`, `env`, `rebind`).
         if !row.when_text.is_empty() {
             let (short_when, dot_rgb) = compact_when(&row.when_text, row.when_tone, theme);
+            let short_when = if crate::mzz::french() {match short_when {
+                "live"=>"direct","reset"=>"réinit.","restart"=>"relance","rebind"=>"touche","listen"=>"écoute",other=>other
+            }}else{short_when};
             let (ww, wh) = Canvas::measure_text(FontStyle::UiSemi, when_font, short_when);
             let wx = rect.right() - 10.0 * s;
             let text_left = wx - ww;
@@ -1678,7 +1713,7 @@ fn paint_inspector_card(
 
     // Eyebrow header
     let eye_font = 10.5 * s;
-    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, "SELECTED SETTING");
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, ui("SELECTED SETTING", "RÉGLAGE SÉLECTIONNÉ"));
     canvas.draw_text(
         card.x + pad_x,
         y,
@@ -1686,7 +1721,7 @@ fn paint_inspector_card(
         eye_font,
         rgba(theme.accent_primary, 240),
         TextAlign::Left,
-        "SELECTED SETTING",
+        ui("SELECTED SETTING", "RÉGLAGE SÉLECTIONNÉ"),
     );
     y += eh + 8.0 * s;
 
@@ -1712,11 +1747,11 @@ fn paint_inspector_card(
     let val_str: &str = match &sel.control {
         RowControl::Toggle { on, is_default } => {
             if *is_default {
-                if *on { "Default (ON)" } else { "Default (OFF)" }
+                if *on { ui("Default (ON)","Activé par défaut") } else { ui("Default (OFF)","Désactivé par défaut") }
             } else if *on {
-                "Enabled"
+                ui("Enabled","Activé")
             } else {
-                "Disabled"
+                ui("Disabled","Désactivé")
             }
         }
         RowControl::Choice { value }
@@ -1740,10 +1775,10 @@ fn paint_inspector_card(
     if !sel.when_text.is_empty() {
         let (short_when, dot) = compact_when(&sel.when_text, sel.when_tone, theme);
         let when_label = match short_when {
-            "live" => "Instant",
-            "reset" => "Instant Reset",
-            "restart" => "Next Launch",
-            "env" => "Env Locked",
+            "live" => ui("Instant", "Immédiat"),
+            "reset" => ui("Instant Reset", "Réinitialisation"),
+            "restart" => ui("Next Launch", "Relance"),
+            "env" => ui("Env Locked", "Verrouillé"),
             other => other,
         };
         let next_x = card.x + pad_x + w1 + 8.0 * s;
@@ -1763,7 +1798,7 @@ fn paint_inspector_card(
     let max_desc_h = (card.bottom() - 14.0 * s - effect_box_h - 10.0 * s - y).max(line_h);
     let max_desc_lines = (max_desc_h / line_h).floor().clamp(1.0, 4.0) as usize;
     let about_text = if model.selected_about.is_empty() {
-        "Configure this option to tune visual fidelity, latency, or frame pacing."
+        ui("Configure this option to tune visual fidelity, latency, or frame pacing.","Ajustez la qualité visuelle, la latence ou la fluidité.")
     } else {
         &model.selected_about
     };
@@ -1800,7 +1835,7 @@ fn paint_inspector_card(
         rgba(eff_rgb, 240),
     );
     let eff_text = if model.selected_effect.is_empty() {
-        "Saved automatically to settings.ini."
+        ui("Saved automatically to settings.ini.","Enregistrement automatique dans settings.ini.")
     } else {
         &model.selected_effect
     };
@@ -1841,8 +1876,9 @@ fn paint_advisor_card(
     // Classify limiter badge text & colour from advisor summary.
     let lim_rgb = tone_rgb(model.limiter_tone, theme);
     let badge = advisor_tag(&model.limiter_text);
+    let badge=if crate::mzz::french(){match badge{"GPU BOUND"=>"LIMITE GPU","CPU BOUND"=>"LIMITE CPU","FPS CAP"=>"LIMITE FPS","LIVE"=>"DIRECT","VRAM FULL"=>"VRAM PLEINE","SHARED FULL"=>"RAM PLEINE","LOW MEMORY"=>"MÉMOIRE BASSE",other=>other}}else{badge};
     let eye_font = 10.5 * s;
-    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, "PERFORMANCE ADVISOR");
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, ui("PERFORMANCE ADVISOR", "PERFORMANCES"));
     canvas.draw_text(
         card.x + pad_x,
         y,
@@ -1850,7 +1886,7 @@ fn paint_advisor_card(
         eye_font,
         rgba(p.fg_muted, 240),
         TextAlign::Left,
-        "PERFORMANCE ADVISOR",
+        ui("PERFORMANCE ADVISOR", "PERFORMANCES"),
     );
 
     // Compact severity chip on top-right of card.
@@ -1880,7 +1916,7 @@ fn paint_advisor_card(
     // Advisor diagnosis + fix wrapped cleanly.
     let body_font = 13.0 * s;
     let line_h = 18.5 * s;
-    let display_limiter = model.limiter_text.replace(" - ", " \u{2014} ");
+    let display_limiter = message(&model.limiter_text).replace(" - ", " \u{2014} ");
     let lines = Canvas::wrap_text(FontStyle::UiSemi, body_font, &display_limiter, content_w, 3);
     for (idx, line) in lines.iter().enumerate() {
         let rgb = if idx == 0 { p.fg } else { p.fg_muted };
@@ -1901,7 +1937,7 @@ fn paint_advisor_card(
         let bar_y = card.bottom() - 18.0 * s;
         if bar_y > y + 2.0 * s {
             let pct = draw_text!("{busy:.0}%");
-            let (_, lh) = Canvas::measure_text(FontStyle::UiBold, 9.5 * s, "GPU UTILIZATION");
+            let (_, lh) = Canvas::measure_text(FontStyle::UiBold, 9.5 * s, ui("GPU UTILIZATION", "UTILISATION GPU"));
             let (_, ph) = Canvas::measure_text(FontStyle::Numeric, 11.0 * s, &pct);
             canvas.draw_text(
                 card.x + pad_x,
@@ -1910,7 +1946,7 @@ fn paint_advisor_card(
                 9.5 * s,
                 rgba(p.fg_subtle, 240),
                 TextAlign::Left,
-                "GPU UTILIZATION",
+                ui("GPU UTILIZATION", "UTILISATION GPU"),
             );
             canvas.draw_text(
                 card.right() - pad_x,
@@ -1970,6 +2006,7 @@ fn paint_status_card(
 
     let has_note = !model.status_note.trim().is_empty();
     let (heading, restart) = status_heading(&model.status_note);
+    let heading=if crate::mzz::french(){match heading{"SESSION SNAPSHOT"=>"SESSION","RESTART REQUIRED"=>"RELANCE REQUISE",_=>"ÉTAT DU MOTEUR"}}else{heading};
     let eye_font = 10.5 * s;
     let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, heading);
     if restart {
@@ -1995,7 +2032,7 @@ fn paint_status_card(
         let note_rgb = if restart { p.warn } else { tone_rgb(model.status_tone, theme) };
         let note_font = 12.5 * s;
         let line_h = 17.5 * s;
-        for line in Canvas::wrap_text(FontStyle::UiSemi, note_font, &model.status_note, content_w, 3) {
+        for line in Canvas::wrap_text(FontStyle::UiSemi, note_font, &message(&model.status_note), content_w, 3) {
             canvas.draw_text(
                 card.x + pad_x,
                 y,
@@ -2019,19 +2056,19 @@ fn paint_status_card(
             .telemetry
             .output_label
             .as_deref()
-            .unwrap_or("Auto Display");
+            .unwrap_or(ui("Auto Display", "Écran auto"));
         let right_val = model
             .telemetry
             .fg_badge
             .as_deref()
             .or(model.telemetry.upscaler_badge.as_deref())
             .or(model.telemetry.hdr_badge.as_deref())
-            .unwrap_or("Standard Pipeline");
+            .unwrap_or(ui("Standard Pipeline", "Pipeline standard"));
 
         draw_mini_tile(
             canvas,
             Rect::new(card.x + pad_x, tile_y, tile_w, tile_h),
-            "OUTPUT",
+            ui("OUTPUT", "SORTIE"),
             left_val,
             s,
             theme,
@@ -2095,7 +2132,7 @@ fn paint_footer(
     let cap_h = 22.0 * s;
 
     // Right-aligned Tequila version & theme tag.
-    let sig = draw_text!("TEQUILA v{} · {theme_name}", env!("CARGO_PKG_VERSION"));
+    let sig = draw_text!("VI MZZ {} LITE 1 R2 · {theme_name}", env!("CARGO_PKG_VERSION"));
     let (sig_w, sig_h) = Canvas::measure_text(FontStyle::Numeric, 11.0 * s, &sig);
     let sig_x = foot.right() - 22.0 * s;
     canvas.draw_text(
@@ -3381,7 +3418,7 @@ mod tests {
         let mut panel = sample_panel_picture_page();
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
         let check = |panel: &Panel, w, h, telemetry: TelemetrySnapshot| {
-            let model = MenuModel::from_panel(panel, telemetry.clone()).unwrap();
+            let model = MenuModel::localized(panel, telemetry.clone()).unwrap();
             let (expected, _) = render_menu(&model, w, h, &theme).unwrap();
             let (actual, layout) = render_live_menu(panel, w, h, &theme, telemetry).unwrap();
             assert!(actual.pixels == expected.pixels);
@@ -3744,6 +3781,21 @@ mod tests {
     }
 
     #[test]
+    fn localized_five_tabs_remain_selectable() {
+        let mut model=MenuModel::from_panel(&sample_panel_picture_page(),sample_telemetry()).unwrap();
+        model.tabs.insert(0,"General".into());
+        model.french();
+        assert_eq!(model.tabs[0],"Général");
+        assert_eq!(model.tabs[1],"Image");
+        for (w,h) in [(1280,720),(1920,1080),(3840,2160)]{
+            let l=MenuLayout::compute(&model,w,h).unwrap();
+            assert_eq!(l.tab_rects.len(),5);
+            assert!(l.tab_rects[0].x>l.shell.x+130.0*l.scale);
+            assert!(l.tab_rects[4].right()<l.shell.right()-140.0*l.scale);
+        }
+    }
+
+    #[test]
     fn tequila_logo_decodes_and_blits_cleanly() {
         let px = tequila_logo_pixels();
         assert_eq!(px.len(), (TEQUILA_LOGO_W as usize) * (TEQUILA_LOGO_H as usize));
@@ -3844,7 +3896,27 @@ mod tests {
         }
 
         let panel = sample_panel_picture_page();
-        let model = MenuModel::from_panel(&panel, sample_telemetry()).unwrap();
+        let mut model = MenuModel::from_panel(&panel, sample_telemetry()).unwrap();
+        model.tabs.insert(0,"General".into());
+        model.active_tab=0;
+        model.rows.truncate(3);
+        model.rows[0].label="Language".into();
+        model.rows[0].control=RowControl::Choice{value:"Français".into()};
+        model.rows[1].label="Monitor".into();
+        model.rows[1].control=RowControl::Choice{value:r"\.\DISPLAY1".into()};
+        model.rows[2].label="Window mode".into();
+        model.rows[2].control=RowControl::Choice{value:"borderless".into()};
+        model.rows[2].when_text="now".into();
+        model.page_subtitle="Language, display, and window mode.".into();
+        model.selected_about="Language used by the runtime overlays.".into();
+        model.selected_effect="Applies now.".into();
+        model.status_note.clear();
+        model.total_items=3;
+        model.cursor_one_based=1;
+        model.scroll_top=0;
+        model.limiter_text="Compiling shaders (834 left)".into();
+        for (i,row) in model.rows.iter_mut().enumerate(){row.selected=i==0;}
+        model.french();
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
         let (menu_canvas, layout) = render_menu(&model, w, h, &theme).unwrap();
         menu_canvas.composite_onto(&mut scene, layout.origin_x as i32, layout.origin_y as i32);
