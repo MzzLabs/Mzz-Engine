@@ -1,64 +1,68 @@
-# Tequila (`tequila.exe` & `tequila-launcher.exe`)
+# Mzz Engine · Mzz tequila v0.5.1 Lite 1
 
-**[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
+**Fork indépendant de [Tequila v0.5.1](https://github.com/recompdev/tequila/releases/tag/v0.5.1) pour Windows x64, maintenu par MzzLabs.** Cette première variante cible les pointes de charge CPU quand une scène demande de nouveaux pipelines graphiques. Elle s’adresse en particulier aux machines à 12 processeurs logiques, comme le Ryzen 5 5500.
 
-**Tequila v0.5.0** is a Windows D3D12 compatibility runtime and custom desktop launcher compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)**, focused on clean visuals, smooth frame pacing, and rock-solid stability across 8 GB to 16 GB+ GPUs and modern multi-core CPUs.
+[Correctif Mzz](https://github.com/MzzLabs/Mzz-Engine/commit/6171526f0ac7b58dfc56ef4b0b53cb45d366b725) · [Compilation et comparaison](#compiler-et-tester) · [Documentation Tequila](README.tequila.md) · [Crédits](ATTRIBUTION.md) · [Licence](LICENSE)
 
-> **License & Upstream Attribution (GPL-3.0-or-later)**  
-> Tequila is free and open-source software licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)), built on **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** with selected fixes adapted from **larp-more-better (LMB)** and community contributors (see [ATTRIBUTION.md](ATTRIBUTION.md)).  
-> **No game files, copyrighted assets, or proprietary NVIDIA/AMD/Intel runtime DLLs are distributed in this repository or its releases.**
+> **État du 21 décembre 2026** — Compilation Release et vérifications hors jeu réussies. Les gains en conduite et la stabilité en session prolongée restent à mesurer. La branche principale contient le code source. Le jeu, les sauvegardes, les caches et les modules tiers installés séparément ne sont pas distribués ici.
 
-## Community & Support
+## Ce que change Lite 1
 
-- **Chat, updates & support:** [Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)
-- **Support development:** [Buy Me a Coffee](https://buymeacoffee.com/recompdev)
+Lorsqu’une voiture arrive dans un quartier dense, le moteur peut préparer des pipelines à l’avance pendant que le rendu en réclame d’autres pour l’image courante. Si les deux travailleurs compilent déjà en arrière-plan, une demande immédiate peut attendre. Lite 1 garde le deuxième travailleur disponible pour les demandes du rendu.
 
----
+| Situation | Tequila 0.5.1 | Mzz Lite 1 |
+|---|---|---|
+| En jeu, 12 processeurs logiques, plafonds automatiques de 2 et 2 | Jusqu’à 2 travaux anticipés | Jusqu’à 1 travail anticipé |
+| Demandes du rendu dans ce cas | Jusqu’à 2 en parallèle | Jusqu’à 2 en parallèle |
+| Chargement initial et préparation en masse | Politique Tequila | Inchangée |
+| Autre nombre de processeurs logiques ou plafonds explicites | Politique Tequila | Inchangée |
 
-## What's New in v0.5.0
+Le total reste limité à deux dans le cas ciblé. Le premier travailleur peut traiter les deux types de travail. Le second sert uniquement les demandes immédiates. La règle utilise le parallélisme disponible que rapporte Rust, sans détecter la marque du CPU. Elle reprend le signal de jeu de Tequila, avec un seuil de 1 000 appels de dessin par image.
 
-- **Smoother:** fewer frame hitches (deferred list translation off by default), distant building lights and road textures stream in on time, and the driver shader cache is trimmed while RAM is tight.
-- **Cleaner launcher:** new launcher and in-game overlay design, Unbounded display type, no outlines, new F9 frame-time graph, new background art. F10 now works with the mouse.
-- **Launcher in 14 languages:** pick one in Appearance → Language, or leave it on Auto.
-- **Share settings:** export your graphics and launch options to a file and import a friend's; PS5 Pro preset beside Series S / X.
-- **Visual fixes:** black squares in the sky and with DLSS below Native, flickering textures on RTX 50, moving light on foliage at night, weather stuck on one cycle.
-- **Stability & frame generation:** gym crash/hang fixed, scope/binocular FPS drop fixed, XeSS Frame Generation on NVIDIA and AMD with proper pacing, DLSS 5 no longer paused by the phone, overlay windows no longer taken for the game window.
-- **Lighter on the CPU:** Intel CPUs no longer take thousands of exceptions a second on a console instruction, per-block global table lock, Reflex pacing that follows CPU load, faster audio, V-Cache CCD pinning on dual-CCD Ryzen.
-- **Memory:** VODKA v0.8.0/v0.8.1 VRAM work, smaller RT slabs under 10 GB, idle DLSS/RR/FG buffers released, about thirty shaders tuned.
+**Compromis à vérifier** — La file des compilations anticipées peut avancer moins vite. Une baisse des saccades sans perte de débit reste une hypothèse. Ce changement ne modifie ni la priorité des lectures DirectStorage, ni les shaders, ni la qualité des textures. Une route floue ne suffit pas à identifier une attente de compilation.
 
-Full release history: [CHANGELOG.md](CHANGELOG.md).
+Le code et le test sont dans [make.rs](crates/larp-gpu/src/pipeline/make.rs). Rechercher `mzz_caps` et `mzz_preserves_demand_and_overrides`. La trace `Mzz tequila v0.5.1 Lite 1 gameplay pipeline limits` indique les plafonds calculés. Le couple `(1, 2)` désigne un travailleur généraliste et deux travailleurs admissibles au total pour les demandes immédiates.
 
----
+## Ce que nous reprenons de Tequila
 
-## Recommended Hardware
+- [Tequila 0.5.0](https://github.com/recompdev/tequila/releases/tag/v0.5.0) a intégré les lectures prioritaires, la protection des ressources en cours de transfert et la reprise de lectures incomplètes.
+- [Tequila 0.5.1](https://github.com/recompdev/tequila/releases/tag/v0.5.1) a réparti une partie de la gestion mémoire GPU entre plusieurs threads CPU, réduit les copies redondantes et revu les préréglages graphiques.
+- Le dossier [launcher](launcher/) contient le launcher amont. [VI Mzz Launcher](https://github.com/MzzLabs/VI-Mzz) est un projet distinct. Les profils de comparaison sont des réglages de déploiement, sans modification des valeurs graphiques par défaut dans le moteur.
 
-| Component | Entry (8–10 GB VRAM) | Recommended (12 GB VRAM) | High-End (16 GB+ VRAM) |
-|---|---|---|---|
-| **GPU** | DXR-capable RTX 20/30/40, RX 6000/7000/9000, or Intel Arc | RTX 4070 / 4070 SUPER / RX 7800 XT+ | RTX 4080 / 4090 / 5070 Ti+ |
-| **CPU** | 6C/12T with AVX2 (`x86-64-v3`) | 8C/16T (Ryzen X3D or Intel Hybrid) | 8C–16C X3D / Intel 13th–14th Gen |
-| **RAM** | 16 GB *(disable pipeline RAM retention if tight)* | 32 GB | 32 GB+ |
-| **Storage** | SSD / NVMe SSD | NVMe SSD | PCIe 4.0 NVMe SSD |
-| **OS** | Windows 10/11 64-bit | Windows 11 64-bit, HAGS + VRR | Windows 11 64-bit, HAGS + VRR |
+## Compiler et tester
 
----
-
-## Quick Start & Updating
-
-- **Updating from an earlier Tequila release:** open **`tequila-launcher.exe`** and click the version button at the top right for a 1-click update, or extract **`tequila-win64.zip`** into a fresh folder. Your saves and `settings.ini` are preserved.
-- **Fresh install:** download **`tequila-win64.zip`** from **Releases**, extract it, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes from the **Runtimes** tab.
-- **First launch:** shaders will recompile once due to updated shader passes; subsequent launches are fast.
-- **Mods & advanced tuning:** see [docs/mods.md](docs/mods.md), [docs/frame-warp.md](docs/frame-warp.md), and [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
-
----
-
-## Building from Source (Windows x64)
-
-Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
+Sous Windows x64, prévoir Rust via rustup, les outils de compilation MSVC, le SDK Windows, LLVM/Clang et `dxc.exe`. La [chaîne Rust](rust-toolchain.toml) est fixée par le dépôt. Exécuter à la racine du projet dans PowerShell.
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "0.5.0"
-$env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
+cargo check --locked -p larp
+cargo test --locked -p larp-gpu --lib -- mzz_preserves pipeline::make::tests mips:: --test-threads=3
+cargo test --locked -p larp-hle --lib dstorage:: -- --test-threads=3
+$env:TEQUILA_BUILD_ID = "0.5.1-lite1"
 cargo build --release --locked -p larp --bin tequila
+.\target\release\tequila.exe --version
 ```
 
-The compiled engine binary is output to `target\release\tequila.exe`.
+Le nom du binaire et la version Cargo restent ceux de Tequila. La variable de compilation identifie la variante dans les journaux. Les [instructions amont](README.tequila.md) décrivent les composants facultatifs. Le programme de mise à jour amont suit Tequila et peut remplacer une compilation personnalisée.
+
+| Vérification locale | Résultat |
+|---|---|
+| GPU, gestion des textures et pipelines | 177 réussis, 4 ignorés |
+| DirectStorage | 111 réussis, 2 ignorés |
+| Liaison sans exécuter le titre | Aucun import manquant signalé |
+| Comparaison en jeu avec Tequila 0.5.1 | En attente |
+
+## Comparer les deux politiques
+
+Dans le processus qui lance le moteur, définir `$env:MZZ_STOCK_PSO = "1"` pour reprendre la politique amont, puis relancer. Pour réactiver Lite, exécuter `Remove-Item Env:MZZ_STOCK_PSO -ErrorAction SilentlyContinue` avant le démarrage suivant. **La présence de la variable suffit**, même si elle vaut zéro. Une valeur explicite de `LARP_IN_PLAY_WORKERS` ou `LARP_IN_WORLD_PIPELINE_WORKERS` neutralise également la règle Lite. Vérifier les plafonds dans les journaux.
+
+Le profil de référence vise un Ryzen 5 5500, une RTX 3060 12 Go, 24 Go de RAM et un SSD NVMe. Utiliser Series X, 1920 × 1080, DLAA natif, ray tracing matériel, Reflex Boost et génération d’images désactivée. Garder la même sauvegarde de départ, le même trajet et des caches déjà préparés. Tester Series S séparément.
+
+Comparer les FPS natifs, le temps sous lequel se situent 99 % des images, les pauses de plus de 100 ms par minute et le nombre d’apparitions tardives de textures. Distinguer le premier lancement à froid des passages suivants. Pour signaler une régression, joindre la version, les plafonds consignés et les étapes de reproduction, en retirant les informations personnelles des journaux.
+
+## Origine et crédits
+
+Merci à **recompdev, Xmarc et aux contributeurs de Tequila** pour le moteur et sa maintenance. Leur [registre des contributions](ATTRIBUTION.md) détaille les apports de [VODKA](https://github.com/skuza-oss/vodka), larp-more-better, Whiskey, NEAT, larp-weather-fix, Beer, Darner, DarlingLucia, LarpCity et des autres projets, auteurs et testeurs. Les mentions et licences amont sont conservées.
+
+L’[import intégral](https://github.com/MzzLabs/Mzz-Engine/commit/9627b95bb7d236c5377805fd92d86cd6e405f7df) reproduit l’arbre du [commit Tequila b24b3df](https://github.com/recompdev/tequila/commit/b24b3df8021749b280ef3bd9b062e6afbb37877d). Le [commit Lite 1](https://github.com/MzzLabs/Mzz-Engine/commit/6171526f0ac7b58dfc56ef4b0b53cb45d366b725) contient les sources de la compilation testée. L’[ancienne base 0.0.5 RC2](https://github.com/MzzLabs/Mzz-Engine/tree/a39a36189735a166e36203cca727547110941035) reste accessible dans l’historique.
+
+Distribution sous [GNU GPL v3 ou ultérieure](LICENSE), sous réserve des licences propres aux composants tiers.
