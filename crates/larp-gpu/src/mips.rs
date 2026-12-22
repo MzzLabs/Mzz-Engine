@@ -2667,6 +2667,8 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame and the shared card sample [`Store::trim`] last went by.
     looked: Option<(u64, u64)>,
+    #[cfg(feature = "lite-mips")]
+    adaptive: lite_budget::Window,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
 }
@@ -2803,7 +2805,17 @@ impl Store {
         self.looked = Some((frame, sample));
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some((limit, asked)) = kept_budget(figures, kept_cap()) else {
+        let cap = kept_cap();
+        #[cfg(feature = "lite-mips")]
+        let cap = if crate::lite_policies().mips {
+            self.adaptive.limit(frame, figures, cap)
+        } else {
+            None // Use the upstream budget-based ceiling, even with the Mzz profile.
+        };
+        let budget = kept_budget(figures, cap);
+        #[cfg(feature = "stream-metrics")]
+        crate::host::lite_stats::cap(budget.map_or(0, |(limit, _)| limit >> 20));
+        let Some((limit, asked)) = budget else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
             self.trim_to_limit(frame);
@@ -2947,6 +2959,8 @@ pub(crate) fn submission() {
 }
 
 mod maintenance;
+#[cfg(feature = "lite-mips")]
+mod lite_budget;
 
 /// Never queue the submission behind a storage worker just to trim the
 /// cache (the contention described in MrHumanRebel's VODKA #947). A split
@@ -4489,6 +4503,13 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline]
 fn add(i: usize, n: u64) {
+    #[cfg(feature = "stream-metrics")]
+    match i {
+        FROM_KEPT => crate::host::lite_stats::REUSED.fetch_add(n, Relaxed),
+        DROPPED => crate::host::lite_stats::EVICTED.fetch_add(n, Relaxed),
+        KEPT_ENTERED => crate::host::lite_stats::RETAINED.fetch_add(n, Relaxed),
+        _ => 0,
+    };
     #[cfg(feature = "diagnostics")]
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
@@ -5274,7 +5295,13 @@ mod kept_limit_tests {
     fn a_new_card_sample_rechecks_the_kept_limit_during_a_long_frame() {
         let mut store = super::Store::default();
         let card = |budget| Figures { budget, system: budget, used: 0 };
-        let limit = |budget| kept_limit(card(budget).base_target(), kept_cap());
+        // These synthetic samples report no usage. The adaptive 768 MiB
+        // profile must stay at its conservative ceiling on missing usage.
+        let expected = match kept_cap() {
+            Some(cap) if cfg!(feature = "lite-mips") && cap == 768 << 20 => Some(512 << 20),
+            other => other,
+        };
+        let limit = |budget| kept_limit(card(budget).base_target(), expected);
 
         // Reading the card can itself refresh the sample.
         store.trim_at(10, 1, || (2, Some(card(16 << 30))));

@@ -37,6 +37,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod inflate_cache;
+#[cfg(feature = "stream-metrics")]
+mod queue_wait;
 mod scratch;
 mod stats;
 mod store;
@@ -626,6 +628,17 @@ fn scheduling() -> &'static Scheduling {
     POLICY.get_or_init(|| Scheduling::from_env(|key| std::env::var(key).ok()))
 }
 
+#[derive(Default)]
+struct QueuePressure {
+    waiting: usize,
+    oldest: Option<Instant>,
+    urgent: bool,
+    #[cfg(feature = "stream-metrics")]
+    oldest_ordinary: Option<Instant>,
+    #[cfg(feature = "stream-metrics")]
+    active: usize,
+}
+
 struct Lanes {
     /// Set and consumed under the same lock as the worker sleep predicate.
     reclaim_zlib: bool,
@@ -700,6 +713,10 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    #[cfg(feature = "stream-metrics")]
+    queue_age: Duration,
+    #[cfg(feature = "stream-metrics")]
+    promoted_tail: Option<bool>,
     boost: ReadBoost,
 }
 
@@ -887,6 +904,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
+        #[cfg(feature = "stream-metrics")]
+        larp_gpu::on_storage_report(queue_wait::report);
         if let Some(report) = policy.ram_pressure_handler() {
             larp_gpu::on_ram_pressure(report);
         }
@@ -1115,6 +1134,8 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         if priority != current && set_worker_priority(priority, burst) {
             current = priority;
         }
+        #[cfg(feature = "stream-metrics")]
+        queue_wait::record(job.queue_age, job.promoted_tail);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Larger hosts keep their existing boosts. On shared cores protect
@@ -1135,6 +1156,10 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
             },
             |into| larp_gpu::mips::landed(into, result.is_ok()),
         );
+        #[cfg(feature = "stream-metrics")]
+        if result.is_ok() {
+            queue_wait::served(&job.request);
+        }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
@@ -1187,21 +1212,28 @@ impl Lanes {
     // Only lane fronts can move. Reads behind the first status neither
     // help it complete nor count toward its remaining tail. Check age
     // once, and only when a polled, fitting candidate actually exists.
-    fn polled_realtime(&self, fits: impl Fn(u64) -> bool, now: impl FnOnce() -> u64) -> Option<u64> {
-        let (first, _, id) = self.lanes.iter().filter_map(|(&id, lane)| {
+    fn polled_realtime(&self, fits: impl Fn(u64) -> bool, now: impl FnOnce() -> u64) -> Option<(u64, bool)> {
+        // Keep short tails first. On an ordinary turn only, consider one
+        // larger tail if no short tail qualifies. No extra scan or timer.
+        let extend = cfg!(feature = "lite-tail") && self.barrier_overrides == 0
+            && larp_gpu::lite_policies().tail;
+        let sampled = std::cell::LazyCell::new(now);
+        self.lanes.iter().filter_map(|(&id, lane)| {
             if lane.class != 3 {
                 return None;
             }
             let (seq, request, ..) = lane.reads.front()?;
             let (barrier, status) = lane.statuses.front()?;
-            if seq >= barrier || lane.reads.get(BARRIER_TAIL).is_some_and(|r| r.0 < *barrier)
-                || !fits(staging_bytes(request))
-            {
+            let exceeds = |n: usize| lane.reads.get(n).is_some_and(|r| r.0 < *barrier);
+            let longer = exceeds(BARRIER_TAIL);
+            if seq >= barrier || longer && (!extend || exceeds(64)) || !fits(staging_bytes(request)) {
                 return None;
             }
-            Some((status.first_poll()?, *seq, id))
-        }).min()?;
-        (now().saturating_sub(first) >= BARRIER_AGE_US).then_some(id)
+            let first = status.first_poll()?;
+            let threshold = if !longer { BARRIER_AGE_US } else if exceeds(48) { 250_000 } else { 100_000 };
+            let current = *sampled;
+            (current.saturating_sub(first) >= threshold).then_some((longer, first, *seq, id))
+        }).min().map(|(longer, _, _, id)| (id, longer))
     }
 
     /// Starts the next read of the class with the least virtual time, from
@@ -1256,6 +1288,8 @@ impl Lanes {
                 self.starved = true;
                 self.publish_pressure();
                 stats::refused();
+                #[cfg(feature = "stream-metrics")]
+                queue_wait::staging_blocked();
                 return None;
             };
 
@@ -1276,15 +1310,23 @@ impl Lanes {
         // at the weighted winner's virtual time, even during an override.
         let mut id = ordinary;
         let mut arrival_floor = None;
+        #[cfg(feature = "stream-metrics")]
+        let mut promoted_tail = None;
         if self.barrier_prio {
             if can_bypass && ordinary == winner && self.barrier_overrides < MAX_BARRIER_OVERRIDES
                 && self.lanes[&ordinary].class == 3
-                && let Some(candidate) = self.polled_realtime(fits, now)
+                && let Some((candidate, extended)) = self.polled_realtime(fits, now)
                 && candidate != ordinary
             {
                 id = candidate;
+                #[cfg(feature = "stream-metrics")]
+                {
+                    promoted_tail = Some(extended);
+                }
                 arrival_floor = Some(self.lanes[&ordinary].clock);
-                self.barrier_overrides += 1;
+                // Extended tails spend the whole override budget so the
+                // next eligible turn returns to normal weighted service.
+                self.barrier_overrides = if extended { MAX_BARRIER_OVERRIDES } else { self.barrier_overrides + 1 };
             } else if ordinary == winner && self.lanes[&ordinary].class == 3 {
                 self.barrier_overrides = 0;
             }
@@ -1307,7 +1349,10 @@ impl Lanes {
         lane.clock += size;
         // No other lane can change under the scheduler lock. The queue
         // depth before this pop is exactly one above the published depth.
-        let (remaining, stream_yield) = self.publish_pressure();
+        let (pressure, stream_yield) = self.publish_pressure();
+        #[cfg(feature = "stream-metrics")]
+        queue_wait::peak_active(pressure.active);
+        let age = submitted.at.elapsed();
         Some(Job {
             lane: id,
             seq,
@@ -1316,7 +1361,11 @@ impl Lanes {
             into,
             staging,
             queued: submitted.stamp,
-            boost: ReadBoost::for_read(burst, remaining + 1, class, submitted.at.elapsed(), stream_yield, guard),
+            #[cfg(feature = "stream-metrics")]
+            queue_age: age,
+            #[cfg(feature = "stream-metrics")]
+            promoted_tail,
+            boost: ReadBoost::for_read(burst, pressure.waiting + 1, class, age, stream_yield, guard),
         })
     }
 
@@ -1379,6 +1428,10 @@ impl Lanes {
                 }
                 Command::Status(mut status) => {
                     status.submitted = submitted.stamp;
+                    #[cfg(feature = "stream-metrics")]
+                    {
+                        status.submitted_at = Some(submitted.at);
+                    }
                     lane.statuses.push_back((seq, status));
                 }
             }
@@ -1387,9 +1440,11 @@ impl Lanes {
         batch.limit = lane.room();
         drop(batch);
         lane.flush();
-        let (waiting, _) = self.publish_pressure();
-        stats::depth(waiting);
-        waiting != 0
+        let (pressure, _) = self.publish_pressure();
+        #[cfg(feature = "stream-metrics")]
+        queue_wait::peak_waiting(pressure.waiting);
+        stats::depth(pressure.waiting);
+        pressure.waiting != 0
     }
 
     /// Whether any lane has a submitted read no worker has started: work a
@@ -1402,27 +1457,34 @@ impl Lanes {
     // never call into the GPU device or take a second queue lock here.
     // Always forward pressure. The GPU owns its publication policy and
     // returns the legacy yield switch. The reader guard never enables shedding.
-    fn publish_pressure(&self) -> (usize, bool) {
-        let (waiting, oldest, urgent) = self.queued_pressure();
-        let enabled = larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
-        (waiting, enabled)
+    fn publish_pressure(&self) -> (QueuePressure, bool) {
+        let pressure = self.queued_pressure();
+        let enabled = larp_gpu::list::update_dstorage_pressure(pressure.waiting, pressure.oldest, pressure.urgent);
+        (pressure, enabled)
     }
 
     // Submitted reads are FIFO within a lane. A staging refusal must
     // retain the original timestamp, while a running read, a status or
     // an unsubmitted batch must never inflate the waiting count.
-    fn queued_pressure(&self) -> (usize, Option<Instant>, bool) {
-        let mut waiting = 0;
-        let mut oldest = None;
-        let mut urgent = false;
+    fn queued_pressure(&self) -> QueuePressure {
+        let mut pressure = QueuePressure::default();
         for lane in self.lanes.values() {
+            #[cfg(feature = "stream-metrics")]
+            {
+                pressure.active += lane.running.len();
+            }
             if let Some((_, _, submitted, _)) = lane.reads.front() {
-                waiting += lane.reads.len();
-                oldest = Some(submitted.at.min(oldest.unwrap_or(submitted.at)));
-                urgent |= lane.class >= 2;
+                pressure.waiting += lane.reads.len();
+                pressure.oldest = Some(submitted.at.min(pressure.oldest.unwrap_or(submitted.at)));
+                pressure.urgent |= lane.class >= 2;
+                #[cfg(feature = "stream-metrics")]
+                if lane.class < 2 {
+                    pressure.oldest_ordinary =
+                        Some(submitted.at.min(pressure.oldest_ordinary.unwrap_or(submitted.at)));
+                }
             }
         }
-        (waiting, oldest, urgent)
+        pressure
     }
 }
 
@@ -1472,6 +1534,10 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            #[cfg(feature = "stream-metrics")]
+            if let Some(submitted) = status.submitted_at {
+                queue_wait::status_written(submitted.elapsed());
+            }
             stats::status_written(status.submitted);
         }
     }
@@ -1706,6 +1772,8 @@ struct Status {
     index: u32,
     /// When the title submitted it.
     submitted: Stamp,
+    #[cfg(feature = "stream-metrics")]
+    submitted_at: Option<Instant>,
 }
 
 impl Drop for Status {
@@ -1715,6 +1783,16 @@ impl Drop for Status {
 }
 
 impl Status {
+    fn new(array: Array, index: u32) -> Self {
+        Self {
+            array,
+            index,
+            submitted: Stamp::now(),
+            #[cfg(feature = "stream-metrics")]
+            submitted_at: None,
+        }
+    }
+
     fn state(&self) -> &StatusArray {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state
@@ -1751,14 +1829,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         return;
     }
     add_ref_instance(array);
-    queue(
-        this,
-        Command::Status(Status {
-            array,
-            index,
-            submitted: Stamp::now(),
-        }),
-    );
+    queue(this, Command::Status(Status::new(array, index)));
 }
 
 /// Adds a command to the queue; blocks while the queue is full. A queue's
@@ -2645,7 +2716,7 @@ mod queue_tests {
             lanes.finish(&running.pop().unwrap(), Ok(()));
             running.push(lanes.start().unwrap());
             push_read(&mut lanes, 2, 8);
-            assert!(lanes.queued_pressure().0 < lanes.burst_threshold.unwrap());
+            assert!(lanes.queued_pressure().waiting < lanes.burst_threshold.unwrap());
             let urgent = lanes.start_for(true, false, &Condvar::new()).unwrap();
             assert_eq!(urgent.lane, 2);
             lanes.finish(&urgent, Ok(()));
@@ -2824,7 +2895,7 @@ mod queue_tests {
         let state = StatusArray::new(1, lanes.barrier_prio);
         assert!(state.begin(0));
         let array: Array = Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast();
-        let status = || Status { array, index: 0, submitted: Stamp::now() };
+        let status = || Status::new(array, 0);
         let observer = status();
         add_ref_instance(array);
         lanes.lanes[&id].unsubmitted.lock().unwrap().push(Command::Status(status()));
@@ -2846,6 +2917,10 @@ mod queue_tests {
         (lanes, status)
     }
 
+    fn pressure_fields(pressure: &QueuePressure) -> (usize, Option<Instant>, bool) {
+        (pressure.waiting, pressure.oldest, pressure.urgent)
+    }
+
     #[test]
     fn stream_pressure_tracks_submitted_fronts_through_staging_and_close() {
         let mut lanes = test_lanes(32);
@@ -2853,7 +2928,7 @@ mod queue_tests {
         lanes.lanes.insert(2, Lane::new(2, 8));
         lanes.lanes[&1].unsubmitted.lock().unwrap()
             .push(Command::Read(QueuedRequest::new(test_req(32, ZLIB)), None));
-        assert_eq!(lanes.queued_pressure(), (0, None, false));
+        assert_eq!(pressure_fields(&lanes.queued_pressure()), (0, None, false));
         lanes.submit(1);
         push_read(&mut lanes, 1, 32);
         let first = Instant::now() - Duration::from_millis(80);
@@ -2862,22 +2937,28 @@ mod queue_tests {
         lanes.lanes.get_mut(&1).unwrap().reads[1].2.at = second;
         push_read(&mut lanes, 2, 32);
         let status = push_status(&mut lanes, 2);
-        assert_eq!(lanes.queued_pressure(), (3, Some(first), true));
+        assert_eq!(pressure_fields(&lanes.queued_pressure()), (3, Some(first), true));
         let running = lanes.start().unwrap();
         assert_eq!(running.lane, 1);
         assert!(lanes.start().is_none());
         assert!(lanes.starved);
-        assert_eq!(lanes.queued_pressure(), (2, Some(second), true));
+        let pressure = lanes.queued_pressure();
+        assert_eq!(pressure_fields(&pressure), (2, Some(second), true));
+        #[cfg(feature = "stream-metrics")]
+        {
+            assert_eq!(pressure.active, 1);
+            assert_eq!(pressure.oldest_ordinary, Some(second));
+        }
         let scheduler = test_scheduler(lanes);
         scheduler.close_lane(2);
-        assert_eq!(scheduler.lock().queued_pressure(), (1, Some(second), false));
+        assert_eq!(pressure_fields(&scheduler.lock().queued_pressure()), (1, Some(second), false));
         assert_eq!(status_result(status.array, 0), E_PENDING);
         let mut lanes = scheduler.lock();
         lanes.finish(&running, Ok(()));
         let last = lanes.start().unwrap();
-        assert_eq!(lanes.queued_pressure(), (0, None, false));
+        assert_eq!(pressure_fields(&lanes.queued_pressure()), (0, None, false));
         lanes.finish(&last, Ok(()));
-        assert_eq!(lanes.queued_pressure(), (0, None, false));
+        assert_eq!(pressure_fields(&lanes.queued_pressure()), (0, None, false));
     }
 
     #[test]
@@ -2956,6 +3037,40 @@ mod queue_tests {
             assert!(!is_complete(status.array, 0));
             assert_eq!(lanes.start_read_with_clock(true, false, || unreachable!()).unwrap().lane, 1);
         }
+    }
+
+    #[cfg(feature = "lite-tail")]
+    #[test]
+    fn lite_stale_tail_only_takes_one_turn_and_respects_boundaries() {
+        for (reads, age, expected) in [
+            (33, 99_999, 1), (48, 100_000, 2), (49, 249_999, 1), (64, 250_000, 2), (65, 900_000, 1),
+        ] {
+            let (mut lanes, status) = realtime_barrier(reads, true);
+            assert_eq!(status.state().result(0, || 20), E_PENDING);
+            let job = lanes.start_read_with_clock(true, false, || 20 + age).unwrap();
+            assert_eq!(job.lane, expected);
+            lanes.finish(&job, Ok(()));
+            if expected == 2 {
+                #[cfg(feature = "stream-metrics")]
+                assert_eq!(job.promoted_tail, Some(true));
+                let next = lanes.start_read_with_clock(true, false, || 900_000).unwrap();
+                assert_eq!(next.lane, 1);
+                lanes.finish(&next, Ok(()));
+            }
+        }
+    }
+
+    #[cfg(feature = "lite-tail")]
+    #[test]
+    fn lite_short_tail_keeps_precedence() {
+        let (mut lanes, status) = realtime_barrier(48, true);
+        assert_eq!(status.state().result(0, || 20), E_PENDING);
+        let short = push_status(&mut lanes, 1);
+        assert_eq!(short.state().result(0, || 100_000), E_PENDING);
+        let mut calls = 0;
+        let job = lanes.start_read_with_clock(true, false, || { calls += 1; 300_000 }).unwrap();
+        assert_eq!((calls, job.lane), (1, 1));
+        lanes.finish(&job, Ok(()));
     }
 
     #[test]
@@ -3374,7 +3489,7 @@ mod queue_tests {
         };
         // The leading status frees a slot when enqueue auto-submits the full batch.
         let array = test_status_array();
-        scheduler.enqueue(1, &pending, Command::Status(Status { array, index: 0, submitted: Stamp::now() }));
+        scheduler.enqueue(1, &pending, Command::Status(Status::new(array, 0)));
         compare_destination_scans(&scheduler.lock());
         for i in 0..65 {
             scheduler.enqueue(1, &pending, read(i));
@@ -3462,11 +3577,7 @@ mod queue_tests {
             finished: Condvar::new(),
         };
         let array = test_status_array();
-        let status = || Status {
-            array,
-            index: 0,
-            submitted: Stamp::now(),
-        };
+        let status = || Status::new(array, 0);
         let observer = status();
         add_ref_instance(array);
         scheduler.enqueue(1, &pending, Command::Status(status()));
@@ -3696,7 +3807,7 @@ mod queue_tests {
         }
         push_read(&mut lanes, HIGH_A, 6 << 20);
         let array = test_status_array();
-        let status = || Status { array, index: 0, submitted: Stamp::now() };
+        let status = || Status::new(array, 0);
         // The observer and queued status each own a reference, including on panic.
         let observer = status();
         add_ref_instance(array);
@@ -4365,7 +4476,7 @@ mod queue_tests {
         lanes.lanes.insert(2, Lane::new(1, 8));
         let s = test_scheduler(lanes);
         let array = test_status_array();
-        let status = || Status { array, index: 0, submitted: Stamp::now() };
+        let status = || Status::new(array, 0);
         let observer = status();
         // Status alone with nothing before it: written by the flush in Submit.
         add_ref_instance(array);

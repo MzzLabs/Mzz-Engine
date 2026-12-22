@@ -1146,10 +1146,19 @@ fn streaming_boost_cap() -> bool {
 /// LARP_THIN_ADAPTIVE_SHED is independent of the legacy inline/priority
 /// policy. It only limits speculative work, on any size frame pool. As with
 /// BACKGROUND_MAX, early marking is needed to distinguish submission demand.
+fn adaptive_default(asked: Option<&str>, legacy: bool, logical: usize) -> bool {
+    match asked {
+        Some(_) => opt_in_flag(asked),
+        None => cfg!(feature = "lite-cpu") && !legacy && logical == 12,
+    }
+}
+
 fn adaptive_shed() -> Option<&'static AdaptiveShed> {
     static SHED: OnceLock<Option<AdaptiveShed>> = OnceLock::new();
     SHED.get_or_init(|| {
-        let enabled = opt_in_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref());
+        let asked = std::env::var("LARP_THIN_ADAPTIVE_SHED").ok();
+        let enabled = (asked.is_some() || crate::lite_policies().cpu)
+            && adaptive_default(asked.as_deref(), legacy_stream_shed(), translator_logical());
         (enabled && early_priority()).then(AdaptiveShed::default)
     }).as_ref()
 }
@@ -4243,6 +4252,10 @@ impl Batch {
         // (Its recordings stay its own until it is dropped, which whoever
         // submits does once the queue has taken these lists: [`Placing`].)
         let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
+        #[cfg(feature = "stream-metrics")]
+        if total_us >= 16_000 {
+            crate::host::lite_stats::slow_submission(total_us);
+        }
         crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
         if threshold != 0 && total_us >= threshold {
             tracing::info!(
@@ -7215,10 +7228,23 @@ mod reserve_tests {
         let asked = std::env::var("LARP_THIN_BACKGROUND_MAX").ok();
         assert_eq!(background_max(), background_max_from(asked.as_deref(), early_priority()));
         let ours = Reserve::ours();
-        let adaptive = early_priority() && opt_in_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref());
+        let asked = std::env::var("LARP_THIN_ADAPTIVE_SHED").ok();
+        let adaptive = early_priority() && asked.as_deref().map_or_else(
+            || cfg!(feature = "lite-cpu") && translator_logical() == 12 && !legacy_stream_shed(),
+            |value| opt_in_flag(Some(value)),
+        );
         assert_eq!(ours.adaptive.is_some(), adaptive);
         assert_eq!((ours.max, ours.on()), (background_max(), background_max() != 0 || adaptive));
         assert!(std::ptr::eq(ours.active, &ACTIVE_WORKERS) && std::ptr::eq(ours.live, &LIVE_WORKERS));
+    }
+
+    #[test]
+    fn lite_adaptive_respects_legacy_and_explicit_choices() {
+        assert_eq!(adaptive_default(None, false, 12), cfg!(feature = "lite-cpu"));
+        assert!(!adaptive_default(None, true, 12));
+        assert!(!adaptive_default(Some("off"), false, 12));
+        assert!(!adaptive_default(None, false, 16));
+        assert!(adaptive_default(Some("1"), false, 16));
     }
 
     #[test]

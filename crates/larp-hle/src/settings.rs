@@ -637,6 +637,16 @@ fn save_choice(
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
+    // F10 still applies the requested multiplier live. Mzz reads this file
+    // between sessions, so persist only the next boot value for that row.
+    #[cfg(feature = "lite-session-fg")]
+    let value = if def.target == Target::FrameGeneration
+        && std::env::var("MZZ_ALLOW_FRAME_GENERATION").as_deref() == Ok("1")
+    {
+        "off"
+    } else {
+        value
+    };
     pending.set(def.key, value, def.page);
     save(path, previous.as_deref(), &pending.text())?;
     *file = pending;
@@ -690,6 +700,8 @@ pub fn load(path: PathBuf) {
     };
     let file = file::File::parse(&text);
     let opts = options(&path, &file);
+    #[cfg(feature = "lite-session-fg")]
+    let opts = mzz_boot_options(opts, std::env::var("MZZ_ALLOW_FRAME_GENERATION").as_deref() == Ok("1"));
     for o in &opts {
         ours(o.def, o.written());
         if o.def.key == "frame_rate" {
@@ -699,6 +711,42 @@ pub fn load(path: PathBuf) {
     }
     larp_gpu::cardmem::observe_settings(&path, vram_choices);
     install(path, file, opts);
+}
+
+// Mzz keeps the provider available, but starts each session on real frames.
+// A launch pin would disable the edit in F10. Only seed the initial options,
+// leaving the live menu, the user's INI and offline preparation independent.
+#[cfg(feature = "lite-session-fg")]
+fn mzz_boot_options(mut opts: Vec<Opt>, enabled: bool) -> Vec<Opt> {
+    if enabled
+        && let Some(fg) = opts.iter_mut().find(|o| o.def.target == Target::FrameGeneration)
+        && fg.env.is_none()
+        && let Some(off) = fg.def.choice_index("off")
+    {
+        fg.wanted = Some(off);
+        fg.running = Some(off);
+    }
+    opts
+}
+
+#[cfg(all(test, feature = "lite-session-fg"))]
+#[test]
+fn mzz_session_fg_starts_off_without_pinning_or_changing_provider() {
+    let file = file::File::parse("[picture]\nframe_generator = dlss\nframe_generation = 2x\n");
+    let mut opts = options(Path::new("memory.ini"), &file);
+    let at = opts.iter().position(|o| o.def.target == Target::FrameGeneration).unwrap();
+    let provider = opts.iter().position(|o| o.def.key == "frame_generator").unwrap();
+    let before = opts[provider].written();
+    opts[at].env = None;
+    opts = mzz_boot_options(opts, false);
+    assert_eq!(opts[at].written(), Some(1.0));
+    opts = mzz_boot_options(opts, true);
+    assert_eq!(opts[at].written(), Some(0.0));
+    assert_eq!(opts[at].wanted, opts[at].running);
+    assert!(opts[at].env.is_none());
+    assert_eq!(opts[provider].written(), before);
+    opts[at].env = Some(("2x".into(), 1.0));
+    assert_eq!(mzz_boot_options(opts, true)[at].written(), Some(1.0));
 }
 
 // Read the running choices, including environment pins and live F10 changes.

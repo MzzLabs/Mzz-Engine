@@ -31,6 +31,11 @@ larp-ultrawide.workspace = true
 tracing.workspace = true
 
 [features]
+lite-tail = ["larp-hle/lite-tail"]
+lite-cpu = ["larp-gpu/lite-cpu"]
+lite-mips = ["larp-gpu/lite-mips"]
+stream-metrics = ["larp-hle/stream-metrics", "larp-core/stream-metrics"]
+lite-session-fg = ["larp-hle/lite-session-fg"]
 replay = ["larp-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.

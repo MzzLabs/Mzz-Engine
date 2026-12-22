@@ -573,6 +573,10 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen, window) = &mut *g;
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
+    #[cfg(feature = "stream-metrics")]
+    if refused != 0 {
+        crate::host::lite_stats::refused(delta.budget, delta.space);
+    }
     // Without a usable budget, keep the pool size and count real refusals.
     let valid_card = pressure_figures(card);
     let next_budget = valid_card

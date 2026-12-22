@@ -157,6 +157,8 @@ mod writers;
 
 pub use draw::world_drawn_for;
 pub use heaps::on_ram_pressure;
+#[cfg(feature = "stream-metrics")]
+pub use host::on_storage_report;
 pub use host::{
     alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
@@ -229,6 +231,36 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// Run controlled comparisons on exactly the same executable and counters.
+/// Unset = all compiled Lite policies. An empty list or "upstream" selects
+/// stock policies. The FG preference and the NVIDIA guard are independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LitePolicies {
+    pub tail: bool,
+    pub cpu: bool,
+    pub mips: bool,
+}
+
+impl LitePolicies {
+    fn parse(selection: Option<&str>) -> Self {
+        let has = |name| selection.is_none_or(|s| s.split(',').any(|v| v.trim() == name));
+        Self { tail: has("tail"), cpu: has("cpu"), mips: has("mips") }
+    }
+}
+
+pub fn lite_policies() -> LitePolicies {
+    static POLICY: std::sync::OnceLock<LitePolicies> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| LitePolicies::parse(std::env::var("MZZ_LITE_POLICIES").ok().as_deref()))
+}
+
+#[test]
+fn lite_policy_selection_is_independent() {
+    assert_eq!(LitePolicies::parse(None), LitePolicies { tail: true, cpu: true, mips: true });
+    assert_eq!(LitePolicies::parse(Some("upstream")), LitePolicies { tail: false, cpu: false, mips: false });
+    assert_eq!(LitePolicies::parse(Some("mips, tail")), LitePolicies { tail: true, cpu: false, mips: true });
+    assert_eq!(LitePolicies::parse(Some("cpu")), LitePolicies { tail: false, cpu: true, mips: false });
+}
 
 fn enabled_by_default(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|value| {

@@ -16,6 +16,7 @@ tracing-subscriber.workspace = true
 [features]
 # Lets `LARP_LOG` enable debug and trace output.
 diagnostics = []
+stream-metrics = []
 
 [lints]
 workspace = true

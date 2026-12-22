@@ -80,6 +80,9 @@ pub fn init() {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    // Mzz inherits warn from the parent. Keep just our bounded summaries visible.
+    #[cfg(feature = "stream-metrics")]
+    let filter = filter.add_directive("mzz_stream=info".parse().expect("static log directive"));
     let path = std::env::var_os("LARP_LOG_FILE");
     let writer = AsyncMakeWriter::new(path.as_deref().map(Path::new));
     let queue = writer.queue.clone();
@@ -88,6 +91,8 @@ pub fn init() {
     {
         let _ = ACTIVE_TX.set(queue);
     }
+    #[cfg(feature = "stream-metrics")]
+    tracing::info!(target: "mzz_stream", "Mzz Vodka 0.9.0 Lite 1 streaming metrics enabled");
 }
 
 fn open_log(path: &Path) -> anyhow::Result<File> {

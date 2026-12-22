@@ -295,6 +295,8 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
 }
 
 fn count(hit: bool, size: usize, memory: bool) {
+    #[cfg(feature = "stream-metrics")]
+    super::queue_wait::reuse(hit);
     static REPORT: OnceLock<bool> = OnceLock::new();
     if !*REPORT.get_or_init(|| std::env::var("LARP_INFLATE_STATS").as_deref() == Ok("1")) {
         return;

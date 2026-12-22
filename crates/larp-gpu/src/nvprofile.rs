@@ -4,7 +4,7 @@
 //! NVIDIA's Windows driver keeps settings per application in profiles (its
 //! driver settings database, by the program's file name) and applies a
 //! process's profile to it. Setting [`SETTING`] is not in NVAPI's header;
-//! with bit [`BIT`] the driver's heap for shaders is larger, and without it
+//! below [`MIN_HEAP_BYTES`] the shader heap may be too small and
 //! the title under the layer is reported to crash on that driver. Until now
 //! each user set it by hand with NVIDIA Profile Inspector (a profile, the
 //! setting, the program added to it). Those steps are made here through
@@ -15,7 +15,7 @@
 //!   and used. With none, the program's file name is put into a profile of
 //!   our own ([`PROFILE`]), made if it is not there, so a renamed program
 //!   gets its own entry in the same profile.
-//! - The bit is added to the value the profile has, and the database is
+//! - Preserve larger heaps from other runtime profiles. The database is
 //!   saved only when the profile or the value changed: every start after
 //!   the first reads and writes nothing more.
 //! - The change is the user's driver configuration: it stays when the
@@ -52,7 +52,21 @@ const GET_SETTING: u32 = 0x73BF_8338;
 
 /// The setting and the bit of its value that is set.
 const SETTING: u32 = 0x001A_BC0F;
-const BIT: u32 = 0x4000_0000;
+const MIN_HEAP_BYTES: u32 = 1024 << 20;
+
+// The driver setting is a size in bytes. OR would silently turn 2 GiB into 3 GiB.
+fn heap_bytes(current: u32) -> u32 {
+    current.max(MIN_HEAP_BYTES)
+}
+
+#[test]
+fn respect_existing_shader_heap() {
+    for mib in [0_u32, 512, 1024, 1536, 2048, 3072] {
+        let bytes = heap_bytes(mib << 20);
+        assert_eq!(bytes, mib.max(1024) << 20);
+        assert_eq!(heap_bytes(bytes), bytes);
+    }
+}
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -309,7 +323,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         SETTING_NOT_FOUND => 0,
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
-    let now = before | BIT;
+    let now = heap_bytes(before);
     if now != before {
         let mut setting = zeroed::<Setting>();
         setting.version = crate::reflex::version::<Setting>();
@@ -385,7 +399,7 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            minimum = format_args!("{MIN_HEAP_BYTES:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
              run `vodka.exe nvprofile` as administrator once, or set \
@@ -393,7 +407,7 @@ pub(crate) fn apply() {
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
-            bit = format_args!("{BIT:#010x}"),
+            minimum = format_args!("{MIN_HEAP_BYTES:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting could not be written; set it by hand in this program's \
              profile (NVIDIA Profile Inspector)"

@@ -3388,6 +3388,17 @@ pub fn on_report(report: fn()) {
     ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
 }
 
+#[cfg(feature = "stream-metrics")]
+pub(crate) mod lite_stats;
+#[cfg(feature = "stream-metrics")]
+static STORAGE_REPORT: OnceLock<fn()> = OnceLock::new();
+
+/// Independent of the input report and of full GPU diagnostics.
+#[cfg(feature = "stream-metrics")]
+pub fn on_storage_report(report: fn()) {
+    let _ = STORAGE_REPORT.set(report);
+}
+
 /// What the runtime prints with each report in every build, release too
 /// (`larp-hle` gameinput's line).
 static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
@@ -22362,6 +22373,12 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            #[cfg(feature = "stream-metrics")]
+            lite_stats::report();
+            #[cfg(feature = "stream-metrics")]
+            if let Some(report) = STORAGE_REPORT.get() {
+                report();
+            }
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
