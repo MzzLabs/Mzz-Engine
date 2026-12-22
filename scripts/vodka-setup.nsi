@@ -8,7 +8,6 @@
 Unicode True
 
 !include "MUI2.nsh"
-!include "FileFunc.nsh"
 
 !ifndef VERSION
   !error "VERSION must be defined (/DVERSION=x.y.z)"
@@ -25,6 +24,7 @@ Unicode True
 
 !define APP_NAME "VODKA"
 !define PUBLISHER "skuza-oss"
+!define WEBSITE "https://vodka.build/"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 !define APP_KEY "Software\${APP_NAME}"
 
@@ -71,19 +71,23 @@ Section "Install" SecInstall
   ; Write uninstaller and HKCU Add/Remove Programs metadata
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
-  IntFmt $0 "0x%08X" $0
+  ; Size of the files this installer ships, in KB. Measuring $INSTDIR instead
+  ; would walk every runtime, mod and cache the user keeps there, which takes
+  ; minutes on an upgrade and delays the shortcuts and registry entries below.
+  SectionGetSize ${SecInstall} $0
 
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "${WEBSITE}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "HelpLink" "${WEBSITE}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\vodka-launcher.exe,0"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
-  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" "$0"
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
 
   ; Start Menu and Desktop shortcuts (WorkingDirectory = $INSTDIR)
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
@@ -104,6 +108,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR\shader-replace"
   RMDir "$INSTDIR\scripts"
+  RMDir "$INSTDIR\linux"
   RMDir "$INSTDIR\licenses"
   RMDir "$INSTDIR"
 

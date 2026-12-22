@@ -1,3 +1,0 @@
-# Packed raw bias dword, then t register, table root slot, entry, byte extent
-shift 6
-128 1 1 84

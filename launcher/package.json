@@ -1,11 +1,12 @@
 {
-  "name": "tequila-launcher",
-  "version": "0.5.1",
+  "name": "larp-launcher",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build",
+    "test": "node --test tests/*.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

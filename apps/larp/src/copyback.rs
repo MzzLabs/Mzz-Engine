@@ -390,7 +390,6 @@ fn install_photo_layouts<E: std::fmt::Display>(
         }
     }
     enabled.store(true, Ordering::Release);
-    tracing::info!("photo layout pitch correction on (phone photo, JPEG and image export readers)");
 }
 
 extern "system" fn linear_layout_init(layout: u64, desc: u64) -> u64 {

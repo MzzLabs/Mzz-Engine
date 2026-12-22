@@ -1,4 +1,3 @@
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! The mouse on the title's menus and map, ported from Darner's
 //! `gameinput.rs` (v2026.12.04.01): the system cursor shows and points.
 //!

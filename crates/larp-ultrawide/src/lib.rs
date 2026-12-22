@@ -8,8 +8,6 @@
 //!
 //! [`start`] reads (or creates) `uw-options.ini` in the given folder and
 //! starts the in-memory patcher, which waits for the title image to be mapped.
-//! A host that also patches the image calls [`defer_until_image_ready`] first
-//! and then [`apply_now`] on its loader thread.
 #![allow(unsafe_code, clippy::all)]
 mod options;
 mod patches;
@@ -34,7 +32,7 @@ pub struct Started {
     pub ui: Option<(u32, u32)>,
     /// VODKA owns the heap, alias pool and back-buffer sizes.
     pub hosted: bool,
-    /// True when memory patches were queued or the patcher thread started.
+    /// True when any memory patch was asked for (and the patcher thread started).
     pub patching: bool,
     /// The options file.
     pub ini: PathBuf,
@@ -59,7 +57,9 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
 /// [`start`] uses VODKA's pools where they cover the ini settings. With
 /// an explicit `custom` size, always use VODKA's pools and apply only
 /// the resolution, aspect and UI patches at that size, for VODKA's own
-/// Resolution option asking for a size the title does not list (3440x1440 or 16:10).
+/// Resolution option asking for a size the title does not list. The launcher
+/// and Benchmark offer 24 sizes across 16:9, 16:10, 21:9, 32:9, 3:2 and 4:3.
+/// An explicit size takes precedence over Ultrawide options (uw-options.ini).
 /// `uw-options.ini` is then neither read nor made, and the back-buffer
 /// block, the render-target heaps and the page pool are left to VODKA
 /// ([`options::Options::hosted`]).
@@ -77,7 +77,13 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u3
     if o.disable_upscaling != options::DisableUpscaling::Off {
         set_env("VICTORY_RENDER_SCALE", "1");
     }
-    let patching = patches::wanted(&o) && patches::GATE.start(o.clone());
+    let patching = patches::wanted(&o) && {
+        let o2 = o.clone();
+        std::thread::Builder::new()
+            .name("ultrawide-patcher".into())
+            .spawn(move || patches::memory_patcher(o2))
+            .is_ok()
+    };
     if o.borderless != options::Borderless::Off {
         let (mode, res) = (o.borderless, o.res);
         std::thread::Builder::new()
@@ -88,23 +94,6 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u3
     Started { res: o.res, ui, hosted: o.hosted, patching, ini: dir.join("uw-options.ini") }
 }
 
-/// Call before [`start_at`] to queue the options without spawning a memory
-/// patcher. The window watcher and pre-load configuration are unaffected.
-pub fn defer_until_image_ready() {
-    patches::GATE.defer();
-}
-
-/// Apply queued patches synchronously, once, to the host's mapped title.
-/// Call [`settle`] immediately afterwards, before installing any other hooks.
-/// A protection error may leave a partial patch, so the host must stop loading.
-///
-/// # Safety
-/// `base` must be the loaded title's base. The host must keep it mapped and
-/// exclude other patchers and title execution for the duration of this call.
-pub unsafe fn apply_now(base: usize) -> std::io::Result<()> {
-    patches::GATE.apply_now(base)
-}
-
 /// VODKA: whether the patches [`start_at`] asked for are in the game, for
 /// sizing memory from them: true once every patch of its list is written
 /// (waiting while they are being written); otherwise false, and the
@@ -113,6 +102,11 @@ pub unsafe fn apply_now(base: usize) -> std::io::Result<()> {
 /// loaded, before what depends on the answer.
 pub fn settle() -> bool {
     patches::GATE.settle()
+}
+
+/// Whether the host can cover an explicit output with default patch options.
+pub fn host_covers_size(res: (u32, u32)) -> bool {
+    patches::host_covers(&options::Options { res: Some(res), ..Default::default() })
 }
 
 /// The size the UI is laid out at for a `res` output with the default

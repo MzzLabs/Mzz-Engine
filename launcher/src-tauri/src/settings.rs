@@ -15,76 +15,6 @@ pub use title::{Page, SETTINGS};
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
-// 0.5.1: the player's display settings stay as they are ([`DISPLAY_KEYS`]).
-const PS5_PRO_PRESET: &[(&str, &str)] = &[
-    ("upscaler", "dlss"),
-    ("upscaler_mode", "quality"),
-    ("ray_reconstruction", "on"),
-    ("frame_generation", "off"),
-    ("frame_generator", "dlss"),
-    ("frame_rate", "60"),
-    ("first_person", "off"),
-    ("motion_blur", "off"),
-    ("reflex", "on"),
-    ("draw_scale", "100%"),
-    // 0.5.1: as VODKA and LMB ship it (ultra structures, ray-traced shadows of distant
-    // lights, long shadows below); the guarded options stay off (screen-space sun
-    // shadows 0, VRS, tree tessellation, unclamped volumetrics: larp-hle clamps them).
-    ("bvh_quality", "ultra"),
-    ("rt_directional_shadows", "low"),
-    ("rt_lod_light_shadows", "on"),
-    ("rt_dynamic_shadows", "on"),
-    // Ultra GI produces white outdoor fog (see larp-hle's clamp_gi_ultra).
-    ("global_illumination_quality", "high"),
-    ("reflection_quality", "high"),
-    ("mirror_quality", "high"),
-    ("directional_shadow_quality", "high"),
-    ("local_shadow_quality", "high"),
-    ("shadow_soft_shadows", "high"),
-    ("directional_screen_space_shadow_quality", "0"),
-    ("desired_fps", "60"),
-    // Leave the aggregate graphics_quality_preset at the title default, as
-    // in PS5 Pro.ini. Select the individual quality levels explicitly.
-    ("lighting_quality", "high"),
-    ("particle_quality", "high"),
-    ("subsurface_scatter_quality", "high"),
-    ("tessellation", "high"),
-    ("texture_quality", "high"),
-    ("volumetrics_quality", "medium"),
-    ("water_quality", "high"),
-    ("async_compute_enabled", "off"),
-    ("damage_models_enabled", "on"),
-    ("decal_quality", "high"),
-    ("decoration_resolution_shift", "0"),
-    ("deepsurface_quality", "high"),
-    ("fur_display_quality", "high"),
-    ("hair_gpu_memory_budget", "high"),
-    ("hair_simulation_quality", "high"),
-    ("texture_streaming_quality", "high"),
-    ("ped_max_texture_quality", "high"),
-    ("ped_prop_max_texture_quality", "high"),
-    ("pom_quality", "high"),
-    ("shadow_alpha_shadow_quality", "high"),
-    ("shadow_alpha_tinted_shadows", "on"),
-    ("shadow_grass_shadows", "high"),
-    ("shadow_long_shadows", "on"),
-    ("shadow_particle_shadows", "on"),
-    ("tree_tessellation_enabled", "off"),
-    ("vehicle_max_texture_quality", "ultra"),
-    ("vehicle_hd_count", "2"),
-    ("volumetrics_lighting_quality", "medium"),
-    // Keep the raymarch grid aligned with interior occlusion under DLSS.
-    ("volumetrics_raymarch_resolution_unclamped", "off"),
-    ("water_lighting_quality", "high"),
-    ("water_simulation_quality", "high"),
-    ("water_surface_wave_sim_quality", "high"),
-    ("weapon_max_texture_quality", "medium"),
-    ("map_msaa", "on"),
-    ("vrs_enabled", "off"),
-    ("timecycle_quality", "medium"),
-];
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Definition {
@@ -97,10 +27,12 @@ pub struct Definition {
     launch_only: bool,
 }
 
+fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
+    SETTINGS.iter().filter(|def| !def.ini_only())
+}
+
 pub fn definitions() -> Vec<Definition> {
-    SETTINGS
-        .iter()
-        .filter(|def| !def.ini_only())
+    launcher_settings()
         .map(|def| Definition {
             key: def.key,
             label: def.label,
@@ -123,31 +55,20 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
-    if value.eq_ignore_ascii_case(DEFAULT) {
+    if def.is_default_value(value) {
         return Some(DEFAULT);
     }
-    def.choices
-        .iter()
-        .find(|choice| choice.text.eq_ignore_ascii_case(value))
-        .or_else(|| {
-            let number = value.parse::<f64>().ok()?;
-            def.choices
-                .iter()
-                .find(|choice| (choice.value - number).abs() < 1e-4)
-        })
-        .map(|choice| choice.text)
+    def.choice_index(value).map(|i| def.choices[i].text)
 }
 
-fn parse(text: &str) -> Values {
+pub(crate) fn parse(text: &str) -> Values {
     let mut values = Values::new();
     for (key, value) in text
         .trim_start_matches('\u{feff}')
         .lines()
         .filter_map(entry)
     {
-        if let Some(def) = SETTINGS
-            .iter()
-            .find(|def| !def.at_launch() && !def.ini_only() && def.key == key)
+        if let Some(def) = launcher_settings().find(|def| !def.at_launch() && def.key == key)
             && let Some(value) = parse_value(def, value)
         {
             if value == DEFAULT {
@@ -169,6 +90,49 @@ pub fn read_optional(path: &Path) -> Result<String> {
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    persist_staged(stage_write(path, data)?, path, || Ok(()))
+}
+
+// Adapted from readmet3xt-lab/Beer-by-Foxhound 7cfbd14 (GPL-3.0-or-later).
+// A scanner can briefly hold the destination open after a read. Keep the
+// synced file and recheck any concurrent edits before each replacement.
+pub(crate) fn persist_staged(
+    file: tempfile::NamedTempFile,
+    path: &Path,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    retry_persist(
+        file,
+        path,
+        |_| check(),
+        |file| file.persist(path),
+        std::thread::sleep,
+    )
+}
+
+fn retry_persist(
+    mut file: tempfile::NamedTempFile,
+    path: &Path,
+    mut check: impl FnMut(&mut tempfile::NamedTempFile) -> Result<()>,
+    mut persist: impl FnMut(tempfile::NamedTempFile) -> Result<fs::File, tempfile::PersistError>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<()> {
+    let mut retries = 20;
+    loop {
+        check(&mut file)?;
+        match persist(file) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+                file = e.file;
+                retries -= 1;
+                sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.error).with_context(|| format!("Replacing {}", path.display())),
+        }
+    }
+}
+
+pub fn stage_write(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -177,9 +141,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
-    file.persist(path)
-        .with_context(|| format!("Replacing {}", path.display()))?;
-    Ok(())
+    Ok(file)
 }
 
 pub fn path(data_dir: &Path) -> std::path::PathBuf {
@@ -190,308 +152,67 @@ pub fn load(data_dir: &Path) -> Result<Values> {
     Ok(parse(&read_optional(&path(data_dir))?))
 }
 
-fn backup_path(data_dir: &Path) -> std::path::PathBuf {
-    path(data_dir).with_file_name("settings-old.ini")
-}
+pub(crate) use crate::budget::vram::VramObserved;
 
-pub fn has_settings_backup(data_dir: &Path) -> Result<bool> {
-    let backup = backup_path(data_dir);
-    match fs::metadata(&backup) {
-        Ok(info) => Ok(info.is_file()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("Checking {}", backup.display())),
+pub(crate) fn load_vram_observed(data_dir: &Path) -> Option<VramObserved> {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024;
+    let file = path(data_dir).with_file_name("vram-observed.json");
+    let meta = fs::symlink_metadata(&file).ok()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct GpuPresetProfile {
-    vendor_id: u32,
-    vram_bytes: u64,
-}
-
-const VENDOR_NVIDIA: u32 = 0x10de;
-const VENDOR_AMD: u32 = 0x1002;
-const VENDOR_INTEL: u32 = 0x8086;
-/// Minimum dedicated VRAM before the PS5 Pro preset enables DLSS Ray Reconstruction
-/// automatically (~11 GiB floor to cover 12 GB-class cards with WDDM/GiB rounding
-/// while keeping 8–10 GB cards protected from NGX RR weight + guide VRAM pressure).
-const RR_PRESET_MIN_VRAM_BYTES: u64 = 11 * 1024 * 1024 * 1024;
-
-// Match the host's DXGI order where available. Legacy enumeration is in
-// display order, so a laptop's display adapter can precede the discrete GPU.
-#[cfg(any(windows, test))]
-fn pick_gpu(
-    adapters: &[GpuPresetProfile],
-    high_performance_order: bool,
-) -> Option<GpuPresetProfile> {
-    if high_performance_order {
-        adapters
-            .iter()
-            .find(|gpu| gpu.vram_bytes > 0)
-            .or(adapters.first())
-            .copied()
-    } else {
-        adapters
-            .iter()
-            .min_by_key(|gpu| std::cmp::Reverse(gpu.vram_bytes))
-            .copied()
+    let file = fs::File::open(file).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
     }
-}
-
-#[cfg(windows)]
-fn detect_gpu() -> Option<GpuPresetProfile> {
-    use windows::{
-        Win32::Graphics::Dxgi::{
-            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
-        },
-        core::Interface,
-    };
-
-    // SAFETY: plain DXGI adapter enumeration; descriptors are filled by DXGI.
-    unsafe {
-        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
-        let preferred = factory.cast::<IDXGIFactory6>().ok();
-        let enumerate = |preferred: Option<&IDXGIFactory6>| {
-            let adapters: Vec<_> = (0..)
-                .map_while(|index| {
-                    match preferred {
-                        Some(f6) => f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                            index,
-                            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                        ),
-                        None => factory.EnumAdapters1(index),
-                    }
-                    .ok()
-                })
-                .filter_map(|adapter| adapter.GetDesc1().ok())
-                .filter(|desc| {
-                    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
-                        && (desc.VendorId, desc.DeviceId) != (0x1414, 0x8c)
-                        && (desc.DedicatedVideoMemory > 0
-                            || matches!(desc.VendorId, VENDOR_NVIDIA | VENDOR_AMD | VENDOR_INTEL))
-                })
-                .map(|desc| GpuPresetProfile {
-                    vendor_id: desc.VendorId,
-                    vram_bytes: desc.DedicatedVideoMemory as u64,
-                })
-                .collect();
-            pick_gpu(&adapters, preferred.is_some())
-        };
-        preferred
-            .as_ref()
-            .and_then(|f6| enumerate(Some(f6)))
-            .or_else(|| enumerate(None))
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
     }
+    let o: VramObserved =
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()?;
+    (o.schema == 1
+        && o.windows >= 3
+        && o.median_budget_mb > 0
+        && o.median_used_mb <= o.peak_used_mb
+        && o.total_samples >= o.windows
+        && o.over_target_samples <= o.total_samples
+        && !o.gpu.trim().is_empty()
+        && !o.driver_version.trim().is_empty())
+    .then_some(o)
 }
 
-#[cfg(not(windows))]
-fn detect_gpu() -> Option<GpuPresetProfile> {
-    None
-}
-
-fn ps5_pro_values() -> Values {
-    PS5_PRO_PRESET
-        .iter()
-        .map(|&(key, value)| (key.into(), value.into()))
-        .collect()
-}
-
-/// Minimum dedicated VRAM required for the enlarged stream pool (`pager.rs`
-/// unlocks past 6.09 GiB only at >= 14 GiB), so PS5 Pro lowers texture
-/// streaming from `high` to `medium` below 14 GiB (e.g. 12 GB GPUs).
-const HIGH_STREAMING_MIN_VRAM_BYTES: u64 = 14 << 30;
-
-/// Adapts the PS5 Pro preset to the detected GPU vendor and VRAM so non-NVIDIA
-/// GPUs get native upscalers (`fsr` / `xess`), `ray_reconstruction = on` is
-/// only enabled on NVIDIA GPUs with >= 12 GB class VRAM, and GPUs under 14 GiB
-/// use `texture_streaming_quality = medium` to avoid 12 GB VRAM overflow.
-fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
-    let mut values = ps5_pro_values();
-    let vram_bytes = gpu.map(|g| g.vram_bytes).unwrap_or(0);
-    if vram_bytes < HIGH_STREAMING_MIN_VRAM_BYTES {
-        values.insert("texture_streaming_quality".into(), "medium".into());
+#[test]
+fn last_run_requires_a_bounded_valid_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = path(dir.path()).with_file_name("vram-observed.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut record = serde_json::to_value(crate::budget::vram::Settings::default()).unwrap();
+    record.as_object_mut().unwrap().extend(
+        serde_json::json!({
+            "schema": 1, "windows": 3, "gpu": "RTX 3070", "driverVersion": "1.2.3.4",
+            "peakUsedMb": 6700, "medianUsedMb": 6400, "medianBudgetMb": 6900,
+            "maxPressureLevel": 1, "overTargetSamples": 0, "totalSamples": 900
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    fs::write(&file, format!("\u{feff}{record}")).unwrap();
+    assert_eq!(
+        load_vram_observed(dir.path()).unwrap().median_budget_mb,
+        6900
+    );
+    for bad in [
+        format!("{record}{}", " ".repeat(65536)),
+        "{".into(),
+        record.to_string().replace("\"windows\":3", "\"windows\":2"),
+    ] {
+        fs::write(&file, bad).unwrap();
+        assert!(load_vram_observed(dir.path()).is_none());
     }
-    match gpu.map(|g| g.vendor_id) {
-        Some(VENDOR_NVIDIA) => {
-            if vram_bytes < RR_PRESET_MIN_VRAM_BYTES {
-                values.insert("ray_reconstruction".into(), "off".into());
-            }
-        }
-        Some(vendor) => {
-            let backend = if vendor == VENDOR_INTEL {
-                "xess"
-            } else {
-                "fsr"
-            };
-            values.insert("upscaler".into(), backend.into());
-            values.insert("frame_generator".into(), backend.into());
-            values.insert("reflex".into(), "off".into());
-            values.insert("ray_reconstruction".into(), "off".into());
-        }
-        None => {
-            // Auto tries available DLSS, then FSR. Forcing an unavailable
-            // backend would bypass that fallback on an unidentified GPU.
-            values.remove("upscaler");
-            values.remove("frame_generator");
-            values.insert("ray_reconstruction".into(), "off".into());
-        }
-    }
-    values
-}
-
-/// The screen's settings a preset never changes: HDR on or off and its
-/// calibration, gamma, and the display mode (Tequila 0.5.1).
-const DISPLAY_KEYS: &[&str] = &[
-    "hdr",
-    "hdr_peak_brightness",
-    "hdr_black_level",
-    "hdr_brightness",
-    "hdr_paper_white",
-    "gamma",
-    "display_mode",
-];
-
-fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
-    let current = path(data_dir);
-    let before = match fs::read(&current) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error).with_context(|| format!("Reading {}", current.display())),
-    };
-    // A preset is a replacement. Merging could retain duplicate overrides or
-    // experimental effects from a different GPU. The screen's settings are the
-    // player's and are carried over.
-    let mut values = ps5_pro_values_for(gpu);
-    let kept = parse(&String::from_utf8_lossy(&before));
-    for key in DISPLAY_KEYS {
-        if let Some(value) = kept.get(*key).filter(|value| *value != DEFAULT && valid_display(key, value)) {
-            values.insert((*key).into(), value.clone());
-        }
-    }
-    let after = rewrite("", &values)?;
-    atomic_write(&backup_path(data_dir), &before)?;
-    atomic_write(&current, after.as_bytes())?;
-    Ok(parse(&after))
-}
-
-fn valid_display(key: &str, value: &str) -> bool {
-    SETTINGS
-        .iter()
-        .find(|def| def.key == key && !def.ini_only() && !def.at_launch())
-        .is_some_and(|def| def.choices.iter().any(|choice| choice.text == value))
-}
-
-/// Keys a settings file may carry between PCs: every key the launcher
-/// writes, except the ones set at launch.
-pub fn shareable_keys() -> impl Iterator<Item = &'static str> {
-    SETTINGS.iter().filter(|def| !def.ini_only() && !def.at_launch()).map(|def| def.key)
-}
-
-/// Whether `value` is one of `key`'s choices (or `default`).
-pub fn valid_choice(key: &str, value: &str) -> bool {
-    SETTINGS
-        .iter()
-        .find(|def| def.key == key && !def.ini_only() && !def.at_launch())
-        .is_some_and(|def| value == DEFAULT || def.choices.iter().any(|choice| choice.text == value))
-}
-
-/// Saves the current settings.ini to settings-old.ini, then applies `changes`
-/// like [`save`] (other lines of the file are kept).
-pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
-    let current = path(data_dir);
-    let before = match fs::read(&current) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error).with_context(|| format!("Reading {}", current.display())),
-    };
-    let after = rewrite(&String::from_utf8_lossy(&before), changes)?;
-    atomic_write(&backup_path(data_dir), &before)?;
-    atomic_write(&current, after.as_bytes())?;
-    Ok(parse(&after))
-}
-
-/// Keys of the PS5 Pro preset the console presets leave as the player set them:
-/// display, input and upscaler choices, not graphics quality.
-const CONSOLE_KEEPS: &[&str] = &[
-    "upscaler",
-    "frame_generation",
-    "frame_generator",
-    "frame_rate",
-    "first_person",
-    "motion_blur",
-    "reflex",
-    "draw_scale",
-];
-
-/// What Series X keeps above the console on a PC: the finest textures of cars, people
-/// and decals (memory, not GPU time; Series X runs with the 6236 MiB texture pool).
-const SERIES_X_TEXTURES: &[(&str, &str)] = &[
-    ("texture_quality", "high"),
-    ("vehicle_max_texture_quality", "ultra"),
-    ("ped_max_texture_quality", "high"),
-    ("ped_prop_max_texture_quality", "high"),
-    ("decal_quality", "high"),
-];
-
-/// The console presets (Tequila 0.5.1, after VODKA's console profiles and
-/// larp-more-better's `series-s` / `series-x`, GPL-3.0-or-later): every graphics
-/// quality the PS5 Pro preset sets goes back to the title's own default, which the
-/// title picks for the console it runs as, so the three choices differ.
-/// - Series S: DLSS Balanced, no Ray Reconstruction: really asks less of the GPU.
-/// - Series X: DLSS Quality and the finest textures of cars, people and decals.
-///
-/// Merged into the player's file (`save_with_backup`), so the ↺ button restores it.
-fn console_values(console: &str) -> Values {
-    let mut values: Values = PS5_PRO_PRESET
-        .iter()
-        .filter(|(key, _)| !CONSOLE_KEEPS.contains(key))
-        .map(|&(key, _)| (key.into(), DEFAULT.into()))
-        .collect();
-    if console == "series-x" {
-        values.insert("upscaler_mode".into(), "quality".into());
-        values.extend(SERIES_X_TEXTURES.iter().map(|&(key, value)| (key.into(), value.into())));
-    } else {
-        values.insert("upscaler_mode".into(), "balanced".into());
-        values.insert("ray_reconstruction".into(), "off".into());
-    }
-    values
-}
-
-pub fn apply_console_preset(data_dir: &Path, console: &str) -> Result<Values> {
-    ensure!(matches!(console, "series-s" | "series-x"), "Choose a console");
-    save_with_backup(data_dir, &console_values(console))
-}
-
-/// Whether a card with `vram_bytes` of dedicated memory starts on Series X: from
-/// 12 GB-class cards (the same ~11 GiB floor as Ray Reconstruction in the PS5 Pro
-/// preset). Smaller ones start on Series S, whose texture pool (3977 MiB instead
-/// of 6236) leaves an 8-10 GB card room for the rest.
-pub fn series_x_for_vram(vram_bytes: u64) -> bool {
-    vram_bytes >= RR_PRESET_MIN_VRAM_BYTES
-}
-
-/// The dedicated memory of the card the presets go by; 0 when unknown.
-pub fn detected_vram() -> u64 {
-    static VRAM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *VRAM.get_or_init(|| detect_gpu().map_or(0, |gpu| gpu.vram_bytes))
-}
-
-/// The values the PS5 Pro preset writes on this PC, as `load` reads them back.
-pub fn ps5_pro_preset_values() -> Result<Values> {
-    Ok(parse(&rewrite("", &ps5_pro_values_for(detect_gpu()))?))
-}
-
-pub fn apply_ps5_pro_preset(data_dir: &Path) -> Result<Values> {
-    apply_ps5_pro_preset_for(data_dir, detect_gpu())
-}
-
-pub fn restore_settings_backup(data_dir: &Path) -> Result<Values> {
-    let backup = backup_path(data_dir);
-    let before = fs::read(&backup).with_context(|| format!("Reading {}", backup.display()))?;
-    atomic_write(&path(data_dir), &before)?;
-    fs::remove_file(&backup).with_context(|| format!("Removing {}", backup.display()))?;
-    load(data_dir)
 }
 
 fn comment_only(line: &str) -> Option<String> {
@@ -501,23 +222,22 @@ fn comment_only(line: &str) -> Option<String> {
     Some(format!("{leading}{}", &value[i..]))
 }
 
+pub(crate) fn valid_choice(def: &title::Setting, value: &str) -> bool {
+    value == DEFAULT || def.choices.iter().any(|choice| choice.text == value)
+}
+
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
-    let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
+    let defs: HashMap<_, _> = launcher_settings().map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
         ensure!(!def.at_launch(), "{key} is a launch setting");
-        ensure!(
-            value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
-            "Invalid value for {}",
-            def.label
-        );
+        ensure!(valid_choice(def, value), "Invalid value for {}", def.label);
     }
 
-    let (bom, source) = text
-        .strip_prefix('\u{feff}')
-        .map_or(("", text), |source| ("\u{feff}", source));
+    let source = text.trim_start_matches('\u{feff}');
+    let bom = &text[..text.len() - source.len()];
     let newline = if source.contains("\r\n") || source.is_empty() {
         "\r\n"
     } else {
@@ -574,7 +294,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             }
         } else if def.at_launch()
             || explicit_defaults.contains(key)
-            || value.eq_ignore_ascii_case(DEFAULT)
+            || def.is_default_value(value)
         {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
@@ -585,8 +305,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     }
 
     for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
-        let additions: Vec<_> = SETTINGS
-            .iter()
+        let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
                 (def.page == page && value != DEFAULT && !written.contains(def.key))
@@ -625,290 +344,308 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     Ok(format!("{bom}{}{newline}", out.join(newline)))
 }
 
+pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
+    let mut changes: Values = launcher_settings()
+        .filter(|def| !def.at_launch())
+        .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
+        .collect();
+    changes.extend(values.clone());
+    rewrite(text, &changes)
+}
+
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     let path = path(data_dir);
-    let before = read_optional(&path)?;
-    let after = rewrite(&before, changes)?;
-    if before != after || !path.exists() {
-        atomic_write(&path, after.as_bytes())?;
+    save_with(&path, changes, |file| file.persist(&path))
+}
+
+fn save_with(
+    path: &Path,
+    changes: &Values,
+    persist: impl FnMut(tempfile::NamedTempFile) -> Result<fs::File, tempfile::PersistError>,
+) -> Result<Values> {
+    let mut before = read_optional(path)?;
+    let mut after = rewrite(&before, changes)?;
+    if before != after || !path.try_exists()? {
+        let mut merges = 0;
+        retry_persist(
+            stage_write(path, after.as_bytes())?,
+            path,
+            |staged| loop {
+                // F10 writes outside the launcher's lock. Recheck after each
+                // sync and sharing violation, including a sync after a merge.
+                let latest = read_optional(path)?;
+                if latest == before {
+                    return Ok(());
+                }
+                ensure!(merges < 4, "Settings keep changing. Please retry the save.");
+                merges += 1;
+                before = latest;
+                after = rewrite(&before, changes)?;
+                *staged = stage_write(path, after.as_bytes())?;
+            },
+            persist,
+            std::thread::sleep,
+        )?;
     }
     Ok(parse(&after))
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn console_presets_reset_quality_and_keep_display_choices() {
-        let values = console_values("series-s");
-        assert_eq!(values["upscaler_mode"], "balanced");
-        assert_eq!(values["ray_reconstruction"], "off");
-        assert_eq!(values["vehicle_max_texture_quality"], DEFAULT);
-        assert_eq!(values["bvh_quality"], DEFAULT);
-        let x = console_values("series-x");
-        assert_eq!(x["upscaler_mode"], "quality");
-        assert_eq!(x["ray_reconstruction"], DEFAULT);
-        assert_eq!(x["vehicle_max_texture_quality"], "ultra");
-        assert_eq!(x["bvh_quality"], DEFAULT);
-        for key in CONSOLE_KEEPS {
-            assert!(!values.contains_key(*key) && !x.contains_key(*key), "{key}");
-        }
-        // Every key and value is one rewrite accepts, and the three presets differ.
-        rewrite("", &values).unwrap();
-        rewrite("", &x).unwrap();
-        assert_ne!(parse(&rewrite("", &x).unwrap()), parse(&rewrite("", &ps5_pro_values()).unwrap()));
-        // Merged into a player's file: quality overrides go, other lines stay.
-        let before = "hdr = on\r\nbvh_quality = ultra\r\nupscaler_mode = quality\r\n";
-        let after = parse(&rewrite(before, &values).unwrap());
-        assert_eq!(after.get("hdr").map(String::as_str), Some("on"));
-        assert_eq!(after.get("upscaler_mode").map(String::as_str), Some("balanced"));
-        assert!(after.get("bvh_quality").is_none_or(|v| v == DEFAULT));
-        assert!(series_x_for_vram(12 << 30) && series_x_for_vram(11 << 30));
-        assert!(!series_x_for_vram(10 << 30) && !series_x_for_vram(8 << 30) && !series_x_for_vram(0));
-    }
-
     use super::*;
 
     #[test]
-    fn ps5_pro_preset_matches_title_choices_and_round_trips() {
-        let changes = ps5_pro_values();
-        assert_eq!(changes.len(), PS5_PRO_PRESET.len(), "duplicate preset key");
-        assert!(!changes.contains_key("hdr"));
-        assert_eq!(changes["global_illumination_quality"], "high");
-        assert_eq!(changes["timecycle_quality"], "medium");
-        assert_eq!(changes["volumetrics_quality"], "medium");
-        assert_eq!(changes["volumetrics_lighting_quality"], "medium");
-        assert!(!changes.contains_key("graphics_quality_preset"));
-        assert_eq!(changes["draw_scale"], "100%");
-        assert_eq!(changes["directional_screen_space_shadow_quality"], "0");
-        assert_eq!(changes["local_shadow_quality"], "high");
-        assert_eq!(changes["directional_shadow_quality"], "high");
-        assert_eq!(changes["shadow_soft_shadows"], "high");
-        assert_eq!(changes["async_compute_enabled"], "off");
-        assert_eq!(changes["vrs_enabled"], "off");
-        assert_eq!(changes["tree_tessellation_enabled"], "off");
-        assert_eq!(changes["volumetrics_raymarch_resolution_unclamped"], "off");
-        for &(key, value) in PS5_PRO_PRESET {
-            let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
-            assert!(
-                def.choices.iter().any(|choice| choice.text == value),
-                "{key} = {value}"
-            );
-        }
-        assert_eq!(parse(&rewrite("", &changes).unwrap()), changes);
-    }
-
-    #[test]
-    fn ps5_pro_uses_dxgi_preference_and_recovers_from_display_order() {
-        let integrated = GpuPresetProfile {
-            vendor_id: VENDOR_INTEL,
-            vram_bytes: 0,
-        };
-        let amd = GpuPresetProfile {
-            vendor_id: VENDOR_AMD,
-            vram_bytes: 8 << 30,
-        };
-        let nv = GpuPresetProfile {
-            vendor_id: VENDOR_NVIDIA,
-            vram_bytes: 16 << 30,
-        };
-        assert_eq!(pick_gpu(&[], false), None);
-        assert_eq!(pick_gpu(&[integrated], true), Some(integrated));
-        assert_eq!(pick_gpu(&[integrated, amd, nv], true), Some(amd));
-        assert_eq!(pick_gpu(&[integrated, amd, nv], false), Some(nv));
-    }
-
-    #[test]
-    fn ps5_pro_replaces_stale_display_settings_at_vram_boundaries() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let stale = concat!(
-            "[picture]\nhdr = on\nhdr_brightness = 100\nhdr_paper_white = 500\n",
-            "hdr_peak_brightness = 4000\nhdr_black_level = 100\ngamma = 30\nexposure = 10\n",
-            "neural_rendering = on\nupscaler = dlss\nray_reconstruction = on\n",
-            "[untested]\nhdr = 1\nray_reconstruction = 1\ngraphics_quality_preset = 3\n",
-            "global_illumination_quality = ultra\nvolumetrics_raymarch_resolution_unclamped = on\n",
-        );
-        for (vendor_id, vram_bytes, backend, rr, streaming) in [
-            (VENDOR_NVIDIA, 0, "dlss", "off", "medium"),
-            (VENDOR_NVIDIA, 10 << 30, "dlss", "off", "medium"),
-            (VENDOR_NVIDIA, (11 << 30) - 1, "dlss", "off", "medium"),
-            (VENDOR_NVIDIA, 11 << 30, "dlss", "on", "medium"),
-            (VENDOR_NVIDIA, 12 << 30, "dlss", "on", "medium"),
-            (VENDOR_INTEL, (14 << 30) - 1, "xess", "off", "medium"),
-            (VENDOR_AMD, 14 << 30, "fsr", "off", "high"),
-            (0xffff, 16 << 30, "fsr", "off", "high"),
-        ] {
-            atomic_write(&path(dir), stale.as_bytes()).unwrap();
-            let gpu = Some(GpuPresetProfile {
-                vendor_id,
-                vram_bytes,
-            });
-            let values = apply_ps5_pro_preset_for(dir, gpu).unwrap();
-            assert_eq!(values, load(dir).unwrap());
-            // 0.5.1: the player's HDR and its calibration and gamma are kept.
-            assert_eq!(values["hdr"], "on");
-            for key in ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "gamma"] {
-                assert!(values.contains_key(key), "{key}");
-            }
-            let mut graphics = values.clone();
-            graphics.retain(|key, _| !DISPLAY_KEYS.contains(&key.as_str()));
-            assert_eq!(graphics, ps5_pro_values_for(gpu));
-            assert_eq!(values["upscaler"], backend);
-            assert_eq!(values["frame_generator"], backend);
-            assert_eq!(values["ray_reconstruction"], rr);
-            assert_eq!(values["texture_streaming_quality"], streaming);
-            assert_eq!(
-                values["reflex"],
-                if vendor_id == VENDOR_NVIDIA {
-                    "on"
-                } else {
-                    "off"
-                }
-            );
-            let text = read_optional(&path(dir)).unwrap();
-            assert_eq!(text.lines().filter_map(entry).count(), values.len());
-            for key in [
-                "exposure",
-                "neural_rendering",
-                "graphics_quality_preset",
-            ] {
-                assert!(!text.contains(key), "{key}");
-            }
-            assert_eq!(fs::read(backup_path(dir)).unwrap(), stale.as_bytes());
-        }
-    }
-
-    #[test]
-    fn ps5_pro_preset_guards_upscaler_and_ray_reconstruction_by_gpu_and_vram() {
-        let gib = 1024 * 1024 * 1024u64;
-        // 16 GB NVIDIA keeps DLSS + Ray Reconstruction
-        let nv16 = ps5_pro_values_for(Some(GpuPresetProfile {
-            vendor_id: VENDOR_NVIDIA,
-            vram_bytes: 16 * gib,
-        }));
-        assert_eq!(nv16["draw_scale"], "100%");
-        assert_eq!(nv16["upscaler"], "dlss");
-        assert_eq!(nv16["frame_generator"], "dlss");
-        assert_eq!(nv16["ray_reconstruction"], "on");
-
-        // 8 GB NVIDIA keeps DLSS but turns Ray Reconstruction off
-        let nv8 = ps5_pro_values_for(Some(GpuPresetProfile {
-            vendor_id: VENDOR_NVIDIA,
-            vram_bytes: 8 * gib,
-        }));
-        assert_eq!(nv8["upscaler"], "dlss");
-        assert_eq!(nv8["frame_generator"], "dlss");
-        assert_eq!(nv8["ray_reconstruction"], "off");
-
-        // AMD switches to FSR and turns Ray Reconstruction off
-        let amd16 = ps5_pro_values_for(Some(GpuPresetProfile {
-            vendor_id: VENDOR_AMD,
-            vram_bytes: 16 * gib,
-        }));
-        assert_eq!(amd16["upscaler"], "fsr");
-        assert_eq!(amd16["frame_generator"], "fsr");
-        assert_eq!(amd16["ray_reconstruction"], "off");
-
-        // Intel switches to XeSS and turns Ray Reconstruction off
-        let intel12 = ps5_pro_values_for(Some(GpuPresetProfile {
-            vendor_id: VENDOR_INTEL,
-            vram_bytes: 12 * gib,
-        }));
-        assert_eq!(intel12["upscaler"], "xess");
-        assert_eq!(intel12["frame_generator"], "xess");
-        assert_eq!(intel12["ray_reconstruction"], "off");
-
-        // Unknown / undetected GPU never forces Ray Reconstruction on blindly
-        let unknown = ps5_pro_values_for(None);
-        assert!(!unknown.contains_key("upscaler"));
-        assert!(!unknown.contains_key("frame_generator"));
-        assert_eq!(unknown["ray_reconstruction"], "off");
-        assert_eq!(unknown["texture_streaming_quality"], "medium");
-        assert_eq!(parse(&rewrite("", &unknown).unwrap()), unknown);
-    }
-
-    #[test]
-    fn ps5_pro_preset_replaces_overrides_and_restores_exact_bytes() {
+    fn reads_and_rewrites_bom_prefixed_first_ini_key() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        let original = concat!(
-            "\u{feff}; custom settings\r\n[picture]\r\nhdr = on ; keep this\n",
-            "frame_rate = 30\r\n[untested]\r\nalpha_transmission = ultra\r\n",
-            "volumetrics_raymarch_resolution_unclamped = on\r\n",
-            "unknown_key = untouched",
-        );
+        let original = "\u{feff}\u{feff}frame_rate = 30\n";
         atomic_write(&path(dir), original.as_bytes()).unwrap();
-        let backup = dir.join("7952987A/settings-old.ini");
-        atomic_write(&backup, b"older backup").unwrap();
-        let nv16 = Some(GpuPresetProfile {
-            vendor_id: VENDOR_NVIDIA,
-            vram_bytes: 16 * 1024 * 1024 * 1024,
-        });
-        let mut expected = ps5_pro_values();
-        expected.insert("hdr".into(), "on".into()); // the player's HDR is kept
-        assert_eq!(apply_ps5_pro_preset_for(dir, nv16).unwrap(), expected);
-        assert!(has_settings_backup(dir).unwrap());
-        assert_eq!(fs::read(&backup).unwrap(), original.as_bytes());
+        assert_eq!(load(dir).unwrap()["frame_rate"], "30");
+        let values = save(dir, &Values::from([("frame_rate".into(), "40".into())])).unwrap();
+        assert_eq!(values["frame_rate"], "40");
+        assert_eq!(fs::read_to_string(path(dir)).unwrap(), original.replace("30", "40"));
+    }
 
-        let text = fs::read_to_string(path(dir)).unwrap();
-        let (picture, untested) = text
-            .strip_prefix("[picture]\r\n")
-            .unwrap()
-            .split_once("\r\n\r\n[untested]\r\n")
-            .unwrap();
-        assert_eq!(
-            picture.lines().count() + untested.lines().count(),
-            PS5_PRO_PRESET.len() + 1
-        );
-        for &(key, value) in PS5_PRO_PRESET {
-            let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
-            let section = if def.page == Page::Picture {
-                picture
+    #[test]
+    fn persist_retries_only_permission_denied_and_keeps_the_staged_file() {
+        use std::io::ErrorKind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        for (kind, failures, retries) in [
+            (ErrorKind::PermissionDenied, 20, 20),
+            (ErrorKind::PermissionDenied, 21, 20),
+            (ErrorKind::InvalidInput, 1, 0),
+        ] {
+            let (mut checks, mut attempts, mut waits) = (0, 0, 0);
+            let result = retry_persist(
+                stage_write(&path, b"saved").unwrap(),
+                &path,
+                |_| {
+                    checks += 1;
+                    Ok(())
+                },
+                |file| {
+                    attempts += 1;
+                    if attempts <= failures {
+                        Err(tempfile::PersistError { file, error: kind.into() })
+                    } else {
+                        file.persist(&path)
+                    }
+                },
+                |delay| {
+                    assert_eq!(delay, std::time::Duration::from_millis(25));
+                    waits += 1;
+                },
+            );
+            assert_eq!((checks, attempts, waits), (retries + 1, retries + 1, retries));
+            if failures == retries {
+                result.unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"saved");
             } else {
-                untested
-            };
-            let expected = format!("{key} = {value}");
-            assert!(section.lines().any(|line| line == expected), "{key}");
+                assert_eq!(result.unwrap_err().downcast::<std::io::Error>().unwrap().kind(), kind);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_edit_stops_a_pending_persist_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, b"original").unwrap();
+        let result = retry_persist(
+            stage_write(&path, b"staged").unwrap(),
+            &path,
+            |_| {
+                ensure!(fs::read(&path)? == b"original", "bindings-changed");
+                Ok(())
+            },
+            |file| Err(tempfile::PersistError { file, error: std::io::ErrorKind::PermissionDenied.into() }),
+            |_| fs::write(&path, b"edited").unwrap(),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "bindings-changed");
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn save_merges_an_f10_edit_during_a_replacement_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path(dir.path());
+        atomic_write(&path, b"frame_rate = 30\nmotion_blur = on\n").unwrap();
+        let changes = Values::from([("frame_rate".into(), "40".into())]);
+        let mut attempts = 0;
+        let saved = save_with(&path, &changes, |file| {
+            attempts += 1;
+            if attempts == 1 {
+                fs::write(&path, "frame_rate = 30\nmotion_blur = off ; F10\n").unwrap();
+                return Err(tempfile::PersistError {
+                    file,
+                    error: std::io::ErrorKind::PermissionDenied.into(),
+                });
+            }
+            file.persist(&path)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(saved["frame_rate"], "40");
+        assert_eq!(saved["motion_blur"], "off");
+        assert_eq!(saved, load(dir.path()).unwrap());
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "frame_rate = 40\nmotion_blur = off ; F10\n"
+        );
+    }
+
+    #[test]
+    fn panel_key_shares_the_runtime_choices_and_reserves_f10() {
+        let def = definitions().into_iter().find(|d| d.key == "panel_key").unwrap();
+        assert_eq!(def.default_detail, Some("f9"));
+        assert!(!def.launch_only && !def.advanced);
+        assert_eq!(def.choices.len(), 20);
+        for choice in def.choices {
+            let changes = Values::from([("panel_key".into(), choice.into())]);
+            let saved = rewrite("", &changes).unwrap();
+            assert!(saved.contains("[picture]"));
+            assert_eq!(parse(&saved), changes);
+        }
+        assert_eq!(parse("panel_key = PgUp")["panel_key"], "pageup");
+        assert_eq!(parse("panel_key = Disabled")["panel_key"], "off");
+        for invalid in ["f10", "F10", "121"] {
+            assert!(parse(&format!("panel_key = {invalid}")).is_empty());
+            assert!(rewrite("", &Values::from([("panel_key".into(), invalid.into())])).is_err());
+        }
+    }
+
+    #[test]
+    fn first_person_fov_has_a_distinct_default_and_preserves_camera_mode() {
+        let key = "first_person_fov";
+        let def = definitions().into_iter().find(|d| d.key == key).unwrap();
+        assert_eq!(def.choices, (70..=120).map(|v| v.to_string()).collect::<Vec<_>>());
+        let change = |value: &str| Values::from([(key.into(), value.into())]);
+        let text = "[picture]\nfirst_person = off\n";
+        for value in ["70", "91", "120"] {
+            let saved = rewrite(text, &change(value)).unwrap();
+            assert_eq!(parse(&saved)[key], value);
+            assert_eq!(parse(&saved)["first_person"], "off");
+            assert!(!parse(&rewrite(&saved, &change("default")).unwrap()).contains_key(key));
+        }
+        for invalid in ["69", "121", "90.5", "NaN"] {
+            assert!(rewrite(text, &change(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn neural_tuning_choices_round_trip_without_changing_other_preferences() {
+        let defs = definitions();
+        let controls: Vec<_> = defs.iter().filter(|d| d.key.starts_with("neural_rendering_")).collect();
+        assert_eq!(controls.len(), 9);
+        let existing = "[picture]\nframe_rate = 120\n; keep\n";
+        for def in controls {
+            assert!(!def.advanced && !def.launch_only);
+            let edit = |value: &str| Values::from([(def.key.into(), value.into())]);
+            for choice in &def.choices {
+                let saved = rewrite(existing, &edit(choice)).unwrap();
+                assert_eq!(parse(&saved)[def.key], *choice);
+                let reset = rewrite(&saved, &edit(DEFAULT)).unwrap();
+                assert!(!parse(&reset).contains_key(def.key));
+                assert!(reset.contains("frame_rate = 120") && reset.contains("; keep"));
+            }
+            assert!(rewrite(existing, &edit("invalid")).is_err());
+        }
+    }
+
+    #[test]
+    fn frame_warp_and_neural_scale_round_trip_in_picture_settings() {
+        let warp = "frame_warp";
+        let scale = "neural_rendering_scale";
+        let def = definitions().into_iter().find(|d| d.key == warp).unwrap();
+        assert_eq!(def.default_detail, Some("off"));
+        assert_eq!(def.choices, ["off", "on"]);
+        assert_eq!(parse("neural_rendering_scale = 0.25")[scale], "25%");
+        let changes = Values::from([(warp.into(), "on".into()), (scale.into(), "25%".into())]);
+        let text = rewrite("", &changes).unwrap();
+        assert!(text.starts_with("[picture]"));
+        assert_eq!(parse(&text), changes);
+        let text = text.replace("frame_warp = on", "frame_warp = on ; local experiment");
+        let reset = Values::from([(warp.into(), "off".into()), (scale.into(), DEFAULT.into())]);
+        let saved = rewrite(&text, &reset).unwrap();
+        assert!(saved.contains("frame_warp = off ; local experiment"));
+        assert_eq!(parse(&saved), Values::from([(warp.into(), "off".into())]));
+        for (key, invalid) in [(warp, "boost"), (scale, "20%")] {
+            assert!(rewrite("", &Values::from([(key.into(), invalid.into())])).is_err());
+        }
+    }
+
+    #[test]
+    fn stick_response_round_trips_in_picture_and_resets_without_losing_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path());
+        assert!(load(dir.path()).unwrap().is_empty());
+        let original = concat!(
+            "; keep this profile\r\n[picture]\r\n",
+            "frame_rate = 60 # cap\r\n",
+            "[other]\r\ncustom = untouched ; note\r\n",
+        );
+        atomic_write(&file, original.as_bytes()).unwrap();
+        let edits = Values::from([
+            ("left_stick_sensitivity".into(), "25%".into()),
+            ("left_stick_curve".into(), "quadratic".into()),
+            ("right_stick_sensitivity".into(), "175%".into()),
+            ("right_stick_curve".into(), "linear".into()),
+        ]);
+        let mut expected = edits.clone();
+        expected.insert("frame_rate".into(), "60".into());
+        assert_eq!(save(dir.path(), &edits).unwrap(), expected);
+        assert_eq!(load(dir.path()).unwrap(), expected);
+        let saved = fs::read_to_string(&file).unwrap();
+        let (_, section) = saved.split_once("[picture]\r\n").unwrap();
+        let (picture, _) = section.split_once("[other]").unwrap();
+        for (key, value) in &edits {
+            let entry = format!("{key} = {value}");
+            assert!(picture.lines().any(|line| line == entry), "{entry}");
         }
 
-        assert_eq!(restore_settings_backup(dir).unwrap(), parse(original));
-        assert_eq!(fs::read(path(dir)).unwrap(), original.as_bytes());
-        assert!(!backup.exists());
-        assert!(!has_settings_backup(dir).unwrap());
+        let reset = edits
+            .keys()
+            .map(|key| (key.clone(), DEFAULT.into()))
+            .collect();
+        assert_eq!(save(dir.path(), &reset).unwrap(), parse(original));
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
     }
 
     #[test]
-    fn ps5_pro_preset_restores_defaults_when_no_settings_existed() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        assert!(!has_settings_backup(dir).unwrap());
-        apply_ps5_pro_preset(dir).unwrap();
-        assert!(has_settings_backup(dir).unwrap());
-        assert!(fs::read(backup_path(dir)).unwrap().is_empty());
-        assert!(restore_settings_backup(dir).unwrap().is_empty());
-        assert!(fs::read(path(dir)).unwrap().is_empty());
-        assert!(!has_settings_backup(dir).unwrap());
+    fn stick_defaults_and_invalid_values_do_not_create_overrides() {
+        let defs = definitions();
+        for (key, default, invalid) in [
+            ("left_stick_sensitivity", "100%", "30%"),
+            ("left_stick_curve", "linear", "cubic"),
+            ("right_stick_sensitivity", "100%", "201%"),
+            ("right_stick_curve", "linear", "2"),
+        ] {
+            let def = defs.iter().find(|d| d.key == key).unwrap();
+            assert_eq!(def.default_detail, Some(default), "{key}");
+            assert!(!def.advanced && !def.launch_only, "{key}");
+            let change = |value: &str| Values::from([(key.into(), value.into())]);
+            let saved = rewrite("", &change(default)).unwrap();
+            assert_eq!(parse(&saved), change(default));
+            for value in [DEFAULT, invalid] {
+                let text = format!("[picture]\n{key} = {value}\n");
+                assert!(parse(&text).is_empty(), "{key} = {value}");
+            }
+            assert!(rewrite(&saved, &change(invalid)).is_err(), "{key}");
+        }
     }
 
     #[test]
-    fn ps5_pro_preset_leaves_settings_intact_if_backup_fails() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        atomic_write(&path(dir), b"original").unwrap();
-        assert!(restore_settings_backup(dir).is_err());
-        fs::create_dir(backup_path(dir)).unwrap();
-        assert!(apply_ps5_pro_preset(dir).is_err());
-        assert_eq!(fs::read(path(dir)).unwrap(), b"original");
-    }
-
-    #[test]
-    fn failed_restore_keeps_the_backup() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        atomic_write(&backup_path(dir), b"original").unwrap();
-        fs::create_dir(path(dir)).unwrap();
-        assert!(restore_settings_backup(dir).is_err());
-        assert_eq!(fs::read(backup_path(dir)).unwrap(), b"original");
+    fn upscaler_auto_is_unpinned_and_performance_remains_explicit() {
+        let key = "upscaler_mode";
+        assert!(definitions().iter().find(|d| d.key == key).unwrap().default_detail.is_none());
+        let text = "upscaler = off\nupscaler_mode = performance\nupscaler_mode = Auto\n";
+        assert!(!parse(text).contains_key(key));
+        let explicit = rewrite(text, &Values::from([(key.into(), "performance".into())])).unwrap();
+        assert_eq!(parse(&explicit)[key], "performance");
+        let reset = rewrite(&explicit, &Values::from([(key.into(), DEFAULT.into())])).unwrap();
+        assert!(!reset.contains(key));
+        assert_eq!(parse(&reset)["upscaler"], "off");
     }
 
     #[test]
@@ -965,19 +702,28 @@ mod tests {
     }
 
     #[test]
-    fn screen_effect_toggles_round_trip_through_settings_ini() {
+    fn screen_effects_round_trip_through_settings_ini() {
         let temp = tempfile::tempdir().unwrap();
         let edits = Values::from([
             ("depth_of_field".into(), "off".into()),
+            ("color_filter".into(), "75%".into()),
             ("vignette".into(), "off".into()),
             ("aim_vignette".into(), "off".into()),
             ("dark_edges".into(), "off".into()),
             ("heat_haze".into(), "off".into()),
         ]);
         let loaded = save(temp.path(), &edits).unwrap();
-        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"] {
-            assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
-        }
-        assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+        assert_eq!(loaded, edits);
+        let filter = definitions()
+            .into_iter()
+            .find(|d| d.key == "color_filter")
+            .unwrap();
+        assert_eq!(filter.default_detail, Some("0%"));
+        assert!(
+            rewrite("", &Values::from([("color_filter".into(), "80%".into())])).is_err()
+        );
+        assert!(
+            rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err()
+        );
     }
 }

@@ -46,13 +46,6 @@ pub(super) const HOLD: Duration = Duration::from_secs(60);
 /// how long until the next: not [`HOLD`], which kept the title's threads for
 /// the first ~33 s in the world after every start (JokieDev on #3863, -12%).
 pub(super) const RETRY: Duration = Duration::from_secs(5);
-/// Minimum time a valid verdict is held before a large scene-load shift
-/// (e.g., entering Downtown VC from an interior) may trigger an early re-trial.
-pub(super) const MIN_HOLD: Duration = Duration::from_secs(10);
-/// Relative draw-count factor that counts as a major scene shift during [`Keeping`].
-const SHIFT_FACTOR: f64 = 2.0;
-/// Consecutive 1 s windows shifted past [`SHIFT_FACTOR`] before re-trying early.
-const SHIFT_WINDOWS: u32 = 2;
 /// Neighbouring windows are compared only if their draws a frame are within
 /// this share of each other.
 const LIKE_DRAWS: f64 = 0.20;
@@ -79,16 +72,17 @@ pub(super) struct Window {
     draws: f64,
     /// The longest frame, ms.
     worst: f64,
+    last_ms: Option<f64>,
 }
 
 impl Window {
-    fn add(&mut self, ms: f64, step: Option<f64>, draws: f64) {
+    fn add(&mut self, ms: f64, draws: f64) {
         self.frames += 1;
         self.ms += ms;
         self.worst = self.worst.max(ms);
         self.draws += draws;
-        if let Some(step) = step {
-            self.steps += step;
+        if let Some(last) = self.last_ms.replace(ms) {
+            self.steps += (ms - last).abs();
             self.steps_n += 1;
         }
     }
@@ -122,25 +116,22 @@ pub(super) struct Verdict {
     pub(super) ratio: f64,
 }
 
-/// Decides from pairs of (deferring, not) windows.
-#[cfg(test)]
-pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
-    verdict_with_draws(pairs).0
+impl Verdict {
+    pub(super) fn pause(self) -> Duration {
+        if self.pairs * 2 < PAIRS { RETRY } else { HOLD }
+    }
 }
 
-fn verdict_with_draws(pairs: &[(Window, Window)]) -> (Verdict, Option<f64>) {
-    let mut ratios: Vec<f64> = Vec::with_capacity(pairs.len());
-    let mut draw_sum = 0.0;
-    for (on, off) in pairs {
-        let (Some(a), Some(b)) = (on.score(), off.score()) else {
-            continue;
-        };
-        let (da, db) = (on.draws(), off.draws());
-        if (da - db).abs() <= LIKE_DRAWS * da.max(db) {
-            ratios.push(a / b);
-            draw_sum += 0.5 * (da + db);
-        }
-    }
+/// Decides from pairs of (deferring, not) windows.
+pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
+    let mut ratios: Vec<f64> = pairs
+        .iter()
+        .filter_map(|(on, off)| {
+            let (a, b) = (on.score()?, off.score()?);
+            let (da, db) = (on.draws(), off.draws());
+            ((da - db).abs() <= LIKE_DRAWS * da.max(db)).then_some(a / b)
+        })
+        .collect();
     let wins = ratios.iter().filter(|&&r| r < 1.0 - MARGIN).count();
     ratios.sort_by(f64::total_cmp);
     let n = ratios.len();
@@ -148,8 +139,7 @@ fn verdict_with_draws(pairs: &[(Window, Window)]) -> (Verdict, Option<f64>) {
     // Most pairs, and at least half the trial's (a trial of few usable
     // pairs keeps the title's threads).
     let defer = n * 2 >= PAIRS && wins * 2 > n && ratio < 1.0 - MARGIN;
-    let mean_draws = (n * 2 >= PAIRS).then(|| draw_sum / n as f64);
-    (Verdict { defer, pairs: n, wins, ratio }, mean_draws)
+    Verdict { defer, pairs: n, wins, ratio }
 }
 
 #[derive(Debug)]
@@ -157,17 +147,8 @@ enum Phase {
     /// Trying: the window under way, deferring or not, and the windows so
     /// far (deferring's waits for its pair).
     Trying { since: Instant, defer: bool, window: Window, waiting: Option<Window>, pairs: Vec<(Window, Window)> },
-    /// Keeping a way until `until`, re-trying early if scene load shifts past
-    /// [`SHIFT_FACTOR`] for [`SHIFT_WINDOWS`] consecutive windows after [`MIN_HOLD`].
-    Keeping {
-        started: Instant,
-        until: Instant,
-        baseline_draws: Option<f64>,
-        sample_since: Instant,
-        sample_draws: f64,
-        sample_frames: u32,
-        shifted_windows: u32,
-    },
+    /// Keeping a way until `until`.
+    Keeping { until: Instant },
 }
 
 /// The controller: told of each presented frame, says which way to
@@ -177,7 +158,6 @@ pub(super) struct Adapt {
     defer: bool,
     phase: Phase,
     last: Option<Instant>,
-    last_ms: Option<f64>,
     drawn: Option<u64>,
 }
 
@@ -188,7 +168,6 @@ impl Adapt {
             defer: true,
             phase: Phase::Trying { since: now, defer: true, window: Window::default(), waiting: None, pairs: Vec::new() },
             last: None,
-            last_ms: None,
             drawn: None,
         }
     }
@@ -201,54 +180,12 @@ impl Adapt {
     /// A frame presented at `now`, with `drawn` draws counted so far. A
     /// verdict when a trial ends.
     pub(super) fn frame(&mut self, now: Instant, drawn: u64) -> Option<Verdict> {
-        let ms = self.last.map(|l| now.saturating_duration_since(l).as_secs_f64() * 1000.0);
-        let draws = self.drawn.map(|d| drawn.saturating_sub(d) as f64);
-        let step = match (ms, self.last_ms) {
-            (Some(a), Some(b)) => Some((a - b).abs()),
-            _ => None,
-        };
-        self.last = Some(now);
-        self.last_ms = ms;
-        self.drawn = Some(drawn);
+        let last = self.last.replace(now);
+        let draws = self.drawn.replace(drawn).map(|d| drawn.saturating_sub(d) as f64);
         match &mut self.phase {
-            Phase::Keeping {
-                started,
-                until,
-                baseline_draws,
-                sample_since,
-                sample_draws,
-                sample_frames,
-                shifted_windows,
-            } => {
-                let mut retry = now >= *until;
-                if !retry
-                    && let Some(base) = *baseline_draws
-                    && now.saturating_duration_since(*started) >= MIN_HOLD
-                {
-                    if let Some(d) = draws {
-                        *sample_draws += d;
-                        *sample_frames += 1;
-                    }
-                    if now.saturating_duration_since(*sample_since) >= WINDOW {
-                        if *sample_frames >= 3 {
-                            let cur = *sample_draws / f64::from(*sample_frames);
-                            let shifted = cur >= FEW_DRAWS
-                                && (cur >= base * SHIFT_FACTOR || base >= cur * SHIFT_FACTOR);
-                            if shifted {
-                                *shifted_windows += 1;
-                                retry = *shifted_windows >= SHIFT_WINDOWS;
-                            } else {
-                                *shifted_windows = 0;
-                            }
-                        }
-                        *sample_since = now;
-                        *sample_draws = 0.0;
-                        *sample_frames = 0;
-                    }
-                }
-                if retry {
+            Phase::Keeping { until } => {
+                if now >= *until {
                     self.defer = true;
-                    self.last_ms = None;
                     self.phase = Phase::Trying {
                         since: now,
                         defer: true,
@@ -261,10 +198,12 @@ impl Adapt {
             }
             Phase::Trying { since, defer, window, waiting, pairs } => {
                 let into = now.saturating_duration_since(*since);
-                if let (Some(ms), Some(draws)) = (ms, draws)
-                    && into >= SETTLE
+                if let (Some(last), Some(draws)) = (last, draws)
+                    && last.saturating_duration_since(*since) >= SETTLE
+                    && last <= now && into <= WINDOW
                 {
-                    window.add(ms, step, draws);
+                    // Score only intervals that started after settling.
+                    window.add(now.saturating_duration_since(last).as_secs_f64() * 1000.0, draws);
                 }
                 if into < WINDOW {
                     return None;
@@ -278,24 +217,12 @@ impl Adapt {
                 *defer = !*defer;
                 *since = now;
                 self.defer = *defer;
-                // Do not compare the first counted frame after switching against a
-                // pre-switch frame if a hitch spanned the SETTLE period.
-                self.last_ms = None;
                 if pairs.len() < PAIRS {
                     return None;
                 }
-                let (v, baseline_draws) = verdict_with_draws(pairs);
+                let v = verdict(pairs);
                 self.defer = v.defer;
-                let next = if v.pairs * 2 < PAIRS { RETRY } else { HOLD };
-                self.phase = Phase::Keeping {
-                    started: now,
-                    until: now + next,
-                    baseline_draws,
-                    sample_since: now,
-                    sample_draws: 0.0,
-                    sample_frames: 0,
-                    shifted_windows: 0,
-                };
+                self.phase = Phase::Keeping { until: now + v.pause() };
                 Some(v)
             }
         }
@@ -320,6 +247,32 @@ mod tests {
             out.extend(a.frame(*at, *drawn));
         }
         out
+    }
+
+    #[test]
+    fn settling_frames_and_cross_boundary_changes_are_excluded() {
+        let start = Instant::now();
+        let mut a = Adapt::new(start);
+        for (i, ms) in [0, 150, 260, 280, 300].into_iter().enumerate() {
+            a.frame(start + Duration::from_millis(ms), 6000 * i as u64);
+        }
+        let Phase::Trying { window, .. } = &a.phase else { panic!("trial ended"); };
+        assert_eq!(window.frames, 2);
+        assert_eq!(window.worst, 20.0);
+        assert_eq!(window.steps_n, 1);
+        assert_eq!(window.steps, 0.0);
+    }
+
+    #[test]
+    fn switch_starts_a_fresh_sequence_of_settled_intervals() {
+        let start = Instant::now();
+        let mut a = Adapt::new(start);
+        for (i, ms) in [200, 240, 980, 1010, 1209, 1240, 1260].into_iter().enumerate() {
+            a.frame(start + Duration::from_millis(ms), 6000 * i as u64);
+        }
+        let Phase::Trying { window, waiting: Some(previous), .. } = &a.phase else { panic!("no switch") };
+        assert_eq!(previous.frames, 2); // The interval ending at 1010 ms ran past WINDOW.
+        assert_eq!((window.frames, window.ms, window.draws, window.steps_n), (1, 20.0, 6000.0, 0));
     }
 
     #[test]
@@ -393,17 +346,19 @@ mod tests {
         let mut a = Adapt::new(at);
         let menus = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 10.0 } else { 16.0 }, 120));
         assert_eq!(menus[0].pairs, 0, "{menus:?}");
+        assert_eq!(menus[0].pause(), Duration::from_secs(5));
         // In the world, well inside HOLD: a real trial has decided already.
         let world = run(&mut a, &mut at, &mut drawn, 20.0, |defer, _| (if defer { 25.0 } else { 33.0 }, 6000));
         assert_eq!(world.len(), 1, "{world:?}");
+        assert_eq!(world[0].pause(), Duration::from_secs(60));
         assert!(world[0].defer && world[0].pairs == PAIRS, "{world:?}");
         assert!(a.defer());
     }
 
     #[test]
     fn windows_of_unlike_load_are_not_compared() {
-        let on = Window { frames: 40, ms: 40.0 * 25.0, steps: 0.0, steps_n: 39, draws: 40.0 * 4000.0, worst: 25.0 };
-        let off = Window { frames: 30, ms: 30.0 * 33.0, steps: 0.0, steps_n: 29, draws: 30.0 * 9000.0, worst: 33.0 };
+        let on = Window { frames: 40, ms: 40.0 * 25.0, steps: 0.0, steps_n: 39, draws: 40.0 * 4000.0, worst: 25.0, ..Window::default() };
+        let off = Window { frames: 30, ms: 30.0 * 33.0, steps: 0.0, steps_n: 29, draws: 30.0 * 9000.0, worst: 33.0, ..Window::default() };
         let v = verdict(&[(on, off); PAIRS]);
         assert_eq!(v.pairs, 0);
         assert!(!v.defer);
@@ -428,55 +383,6 @@ mod tests {
         // Then tried again, and the second trial ends with a verdict too.
         let v = run(&mut a, &mut at, &mut drawn, 16.0, |defer, _| (if defer { 40.0 } else { 33.0 }, 6000));
         assert_eq!(v.len(), 1, "{v:?}");
-        assert!(!v[0].defer);
-    }
-
-    #[test]
-    fn switch_boundary_hitch_does_not_pollute_the_next_windows_step() {
-        let mut at = Instant::now();
-        let mut drawn = 0u64;
-        let mut a = Adapt::new(at);
-        // Advance until the exact frame that flips defer from true -> false.
-        let mut flipped = false;
-        for _ in 0..50 {
-            at += Duration::from_millis(25);
-            drawn += 6000;
-            assert!(a.frame(at, drawn).is_none());
-            if !a.defer() {
-                flipped = true;
-                break;
-            }
-        }
-        assert!(flipped, "expected mode switch at WINDOW");
-        assert!(a.last_ms.is_none(), "switch must clear last_ms");
-        // Feed a single 250 ms frame spanning SETTLE right after the switch, then 30 ms frames.
-        at += Duration::from_millis(250);
-        drawn += 6000;
-        let _ = a.frame(at, drawn);
-        for _ in 0..4 {
-            at += Duration::from_millis(30);
-            drawn += 6000;
-            let _ = a.frame(at, drawn);
-        }
-        if let Phase::Trying { window, .. } = &a.phase {
-            // Only the first 30 ms frame steps against 250 ms; the 250 ms frame itself has no step.
-            assert_eq!(window.steps_n, window.frames - 1, "first counted frame must have no cross-switch step");
-        } else {
-            panic!("expected Trying phase");
-        }
-    }
-
-    #[test]
-    fn large_scene_load_shift_retries_early_after_min_hold() {
-        let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
-        // Initial trial in a light scene (2,000 draws/frame): deferring wins.
-        let v = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 25.0 } else { 33.0 }, 2000));
-        assert_eq!(v.len(), 1);
-        assert!(v[0].defer);
-        // Stay in a heavy scene (6,000 draws/frame > 2x baseline): retries well before HOLD (60 s).
-        let v = run(&mut a, &mut at, &mut drawn, 30.0, |defer, _| (if defer { 45.0 } else { 33.0 }, 6000));
-        assert_eq!(v.len(), 1, "expected early re-trial on scene load shift, got {v:?}");
         assert!(!v[0].defer);
     }
 }

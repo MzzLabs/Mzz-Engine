@@ -1,5 +1,3 @@
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
-// Performance changes adapted from VODKA v0.7.7 (2b49376), GPL-3.0-or-later.
 //! The console's audio DSP (`chad.dll`): streams that convolve blocks of
 //! float samples with an impulse response (reverb), or run other block
 //! transforms, on a coprocessor.
@@ -101,25 +99,11 @@ struct Blocks {
 struct BlockState {
     in_flight: u32,
     waiters: u32,
-    spare: Vec<Vec<f32>>,
+    spare: Option<Vec<f32>>,
 }
 
 impl Blocks {
-    fn new(asynchronous: bool) -> Self {
-        let mut blocks = Self::default();
-        if asynchronous {
-            // A late block may overlap the next one. Keep both buffers
-            // across bursts instead of allocating a second one every time.
-            blocks.state.get_mut().unwrap().spare = (0..MAX_IN_FLIGHT)
-                .map(|_| Vec::with_capacity(conv::BLOCK))
-                .collect();
-        }
-        blocks
-    }
-
-    // The second result permits inline completion only when this command
-    // has no predecessor in flight. The title has one submitter per stream.
-    fn reserve(&self, copy: bool, ticket: u32) -> (Option<Vec<f32>>, bool) {
+    fn reserve(&self, copy: bool, ticket: u32) -> Option<Vec<f32>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let full = state.in_flight >= MAX_IN_FLIGHT;
         if full {
@@ -132,7 +116,7 @@ impl Blocks {
         }
         let late = state.in_flight != 0;
         state.in_flight += 1;
-        let input = copy.then(|| state.spare.pop().unwrap_or_default());
+        let input = copy.then(|| state.spare.take().unwrap_or_default());
         drop(state);
         if full && FULL.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(
@@ -145,15 +129,15 @@ impl Blocks {
                 "audio DSP: block reserved while previous block still running"
             );
         }
-        (input, !late)
+        input
     }
 
     /// Last access to the stream. Notify under the lock so teardown cannot
     /// free the condition variable before this worker has finished using it.
     fn complete(&self, input: Option<Vec<f32>>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(input) = input {
-            state.spare.push(input);
+        if state.spare.is_none() {
+            state.spare = input;
         }
         state.in_flight -= 1;
         if state.waiters != 0 {
@@ -192,6 +176,17 @@ fn asynchronous() -> bool {
     super::apu::asynchronous()
 }
 
+pub(crate) fn wait_until_none(count: &AtomicU32, what: &str) {
+    let since = std::time::Instant::now();
+    let mut said = false;
+    while count.load(Ordering::Acquire) != 0 {
+        if !said && since.elapsed() > std::time::Duration::from_secs(5) {
+            said = true;
+            tracing::error!(what, left = count.load(Ordering::Relaxed), "audio: still waiting after 5 s for worker threads to drain");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
 
 struct Job {
     stream: *const Stream,
@@ -460,72 +455,45 @@ pub mod conv {
             }
         }
 
-        // Keep all 32 complex sums in eight YMM registers across the entire
-        // lag list. Preserve the two fused operations per component per lag.
         #[target_feature(enable = "avx2,fma")]
-        pub(super) unsafe fn accumulate<const SPARSE: bool>(c: &mut Convolver, head: usize, active_tiles: u32) {
-            let parts = c.ring_live.len();
-            assert!(c.active.iter().all(|&(r, p)| r < parts && p < parts));
-            for t in 0..NUM_TILES {
-                if !c.prepare_tile(head, t, active_tiles) {
-                    continue;
-                }
-                let b = t * TILE_BINS;
-                let range = t * parts..(t + 1) * parts;
-                let ring = &c.ring[range.clone()];
-                let ir = &c.ir[range];
-
-                // SAFETY: both slabs have parts entries and the lag indices
-                // were checked above. Each tile consists of two consecutive
-                // 32-float planes. The four 8-float accesses per plane and
-                // FFT output tile are aligned and in bounds (see layout checks).
+        fn group<const P: usize>(
+            re: &mut [f32; N],
+            im: &mut [f32; N],
+            pairs: [(&Spectrum, &Spectrum); P],
+        ) {
+            for b in (0..BLOCK).step_by(8) {
+                // SAFETY: each spectrum and accumulator holds at least BLOCK
+                // floats per plane. BLOCK is a multiple of eight.
                 unsafe {
-                    let mut ar0 = _mm256_setzero_ps();
-                    let mut ai0 = _mm256_setzero_ps();
-                    let mut ar1 = _mm256_setzero_ps();
-                    let mut ai1 = _mm256_setzero_ps();
-                    let mut ar2 = _mm256_setzero_ps();
-                    let mut ai2 = _mm256_setzero_ps();
-                    let mut ar3 = _mm256_setzero_ps();
-                    let mut ai3 = _mm256_setzero_ps();
-
-                    let r_const = ring.as_ptr();
-                    let ir_ptr = ir.as_ptr();
-                    for &(r, p) in &c.active {
-                        if SPARSE && c.ir_tiles[p] & (1 << t) == 0 {
-                            continue;
-                        }
-                        let rf = r_const.add(r).cast::<f32>();
-                        let hf = ir_ptr.add(p).cast::<f32>();
-                        macro_rules! tile_cmac {
-                            ($ar:ident, $ai:ident, $o:expr) => {{
-                                let xr = _mm256_load_ps(rf.add($o));
-                                let xi = _mm256_load_ps(rf.add(TILE_BINS + $o));
-                                let hr = _mm256_load_ps(hf.add($o));
-                                let hi = _mm256_load_ps(hf.add(TILE_BINS + $o));
-                                $ar = _mm256_fmadd_ps(xr, hr, $ar);
-                                $ar = _mm256_fnmadd_ps(xi, hi, $ar);
-                                $ai = _mm256_fmadd_ps(xr, hi, $ai);
-                                $ai = _mm256_fmadd_ps(xi, hr, $ai);
-                            }};
-                        }
-                        tile_cmac!(ar0, ai0, 0);
-                        tile_cmac!(ar1, ai1, 8);
-                        tile_cmac!(ar2, ai2, 16);
-                        tile_cmac!(ar3, ai3, 24);
+                    let mut ar = _mm256_loadu_ps(re.as_ptr().add(b));
+                    let mut ai = _mm256_loadu_ps(im.as_ptr().add(b));
+                    for &(x, h) in &pairs {
+                        let xr = _mm256_loadu_ps(x.re.as_ptr().add(b));
+                        let xi = _mm256_loadu_ps(x.im.as_ptr().add(b));
+                        let hr = _mm256_loadu_ps(h.re.as_ptr().add(b));
+                        let hi = _mm256_loadu_ps(h.im.as_ptr().add(b));
+                        ar = _mm256_fmadd_ps(xr, hr, ar);
+                        ar = _mm256_fnmadd_ps(xi, hi, ar);
+                        ai = _mm256_fmadd_ps(xr, hi, ai);
+                        ai = _mm256_fmadd_ps(xi, hr, ai);
                     }
-
-                    let r_dst = c.fft_re.0.as_mut_ptr().add(b);
-                    let i_dst = c.fft_im.0.as_mut_ptr().add(b);
-                    _mm256_store_ps(r_dst, ar0);
-                    _mm256_store_ps(i_dst, ai0);
-                    _mm256_store_ps(r_dst.add(8), ar1);
-                    _mm256_store_ps(i_dst.add(8), ai1);
-                    _mm256_store_ps(r_dst.add(16), ar2);
-                    _mm256_store_ps(i_dst.add(16), ai2);
-                    _mm256_store_ps(r_dst.add(24), ar3);
-                    _mm256_store_ps(i_dst.add(24), ai3);
+                    _mm256_storeu_ps(re.as_mut_ptr().add(b), ar);
+                    _mm256_storeu_ps(im.as_mut_ptr().add(b), ai);
                 }
+            }
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn accumulate(c: &mut Convolver) {
+            // Walk four contiguous streams together, keeping both sums in
+            // registers. Do not stride across the entire ring for each bin.
+            let (groups, tail) = c.active.as_chunks::<4>();
+            for group_indices in groups {
+                let pairs = group_indices.map(|(r, p)| (&c.ring[r], &c.ir[p]));
+                group(&mut c.fft_re, &mut c.fft_im, pairs);
+            }
+            for &(r, p) in tail {
+                group(&mut c.fft_re, &mut c.fft_im, [(&c.ring[r], &c.ir[p])]);
             }
         }
 
@@ -550,62 +518,30 @@ pub mod conv {
         }
     }
 
-    const TILE_BINS: usize = 32;
-    const NUM_TILES: usize = BLOCK / TILE_BINS;
-
-    // Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
-    // Both slabs are [frequency tile][partition]. The ring head moves
-    // backwards so increasing lags stream forward in two runs, avoiding
-    // the 4 KiB stride between spectrum planes. Keep liveness out of the
-    // four-cacheline tile so consecutive partitions stay contiguous.
-    #[repr(C, align(256))]
-    #[derive(Clone, Copy)]
-    struct FreqTile {
-        re: [f32; TILE_BINS],
-        im: [f32; TILE_BINS],
+    #[derive(Clone)]
+    #[repr(align(32))]
+    struct Spectrum {
+        re: [f32; BLOCK],
+        im: [f32; BLOCK],
+        nonzero: bool,
     }
 
-    impl FreqTile {
+    impl Spectrum {
         const ZERO: Self = Self {
-            re: [0.0; TILE_BINS],
-            im: [0.0; TILE_BINS],
+            re: [0.0; BLOCK],
+            im: [0.0; BLOCK],
+            nonzero: false,
         };
-
-        #[inline(always)]
-        fn capture(&mut self, re: &AlignedFftBuf, im: &AlignedFftBuf, b: usize) {
-            self.re.copy_from_slice(&re.0[b..b + TILE_BINS]);
-            self.im.copy_from_slice(&im.0[b..b + TILE_BINS]);
-        }
     }
-
-    #[repr(C, align(64))]
-    struct AlignedFftBuf([f32; N]);
-
-    const _: () = {
-        assert!(BLOCK.is_multiple_of(TILE_BINS));
-        assert!(NUM_TILES == u32::BITS as usize);
-        assert!(TILE_BINS == 32);
-        assert!(std::mem::offset_of!(FreqTile, re) == 0);
-        assert!(std::mem::offset_of!(FreqTile, im) == TILE_BINS * std::mem::size_of::<f32>());
-        assert!(std::mem::size_of::<FreqTile>() == 2 * TILE_BINS * std::mem::size_of::<f32>());
-        assert!(std::mem::align_of::<FreqTile>() == 256);
-        assert!(std::mem::align_of::<AlignedFftBuf>() == 64);
-    };
 
     pub struct Convolver {
-        ir: Box<[FreqTile]>,
-        ring: Box<[FreqTile]>,
-        // Bit t is set only for a nonempty 32-bin tile in this lag.
-        ir_tiles: Box<[u32]>,
-        all_tiles: u32,
-        sparse: bool,
-        ring_live: Box<[bool]>,
-        live_blocks: usize,
+        ir: Vec<Spectrum>,
+        ring: Vec<Spectrum>,
         ring_head: usize,
         active: Vec<(usize, usize)>,
         kernels: DspKernels,
-        fft_re: Box<AlignedFftBuf>,
-        fft_im: Box<AlignedFftBuf>,
+        fft_re: Box<[f32; N]>,
+        fft_im: Box<[f32; N]>,
     }
 
     impl Convolver {
@@ -618,177 +554,103 @@ pub mod conv {
             if num_partitions == 0 {
                 return None;
             }
-            let total = NUM_TILES.checked_mul(num_partitions)?;
-            let mut ir = vec![FreqTile::ZERO; total].into_boxed_slice();
-            let mut ir_tiles = vec![0u32; num_partitions].into_boxed_slice();
-            for (p, src) in ir_slice.chunks_exact(N).take(num_partitions).enumerate() {
-                for (t, bins) in src.chunks_exact(2 * TILE_BINS).enumerate() {
-                    if bins.iter().all(|&v| v == 0.0) {
-                        continue;
-                    }
-                    ir_tiles[p] |= 1 << t;
-                    let tile = &mut ir[t * num_partitions + p];
-                    for (i, bin) in bins.chunks_exact(2).enumerate() {
-                        tile.re[i] = bin[0];
-                        tile.im[i] = bin[1];
-                    }
+            let mut ir = vec![Spectrum::ZERO; num_partitions];
+            for (part, src) in ir.iter_mut().zip(ir_slice.chunks_exact(N)) {
+                for (b, bin) in src.chunks_exact(2).enumerate() {
+                    part.re[b] = bin[0];
+                    part.im[b] = bin[1];
+                    part.nonzero |= bin[0] != 0.0 || bin[1] != 0.0;
                 }
             }
             Some(Self {
                 ir,
-                ring: vec![FreqTile::ZERO; total].into_boxed_slice(),
-                all_tiles: ir_tiles.iter().fold(0, |mask, &tiles| mask | tiles),
-                sparse: ir_tiles.iter().any(|&mask| mask != 0 && mask != u32::MAX),
-                ir_tiles,
-                ring_live: vec![false; num_partitions].into_boxed_slice(),
-                live_blocks: 0,
+                ring: vec![Spectrum::ZERO; num_partitions],
                 ring_head: 0,
                 active: Vec::with_capacity(num_partitions),
                 kernels: DspKernels::configured(),
-                fft_re: Box::new(AlignedFftBuf([0.0; N])),
-                fft_im: Box::new(AlignedFftBuf([0.0; N])),
+                fft_re: Box::new([0.0; N]),
+                fft_im: Box::new([0.0; N]),
             })
         }
 
-        // Capture live input even if only a future lag needs this tile.
-        // An inactive tile must contribute exact zeros to the inverse FFT.
-        #[inline]
-        fn prepare_tile(&mut self, head: usize, t: usize, active_tiles: u32) -> bool {
-            let b = t * TILE_BINS;
-            let bit = 1 << t;
-            if self.ring_live[head] && self.all_tiles & bit != 0 {
-                self.ring[t * self.ring_live.len() + head].capture(&self.fft_re, &self.fft_im, b);
-            }
-            if active_tiles & bit != 0 {
-                return true;
-            }
-            if active_tiles != 0 {
-                self.fft_re.0[b..b + TILE_BINS].fill(0.0);
-                self.fft_im.0[b..b + TILE_BINS].fill(0.0);
-            }
-            false
-        }
-
-        fn accumulate<const SPARSE: bool>(&mut self, head: usize, active_tiles: u32) {
+        fn accumulate(&mut self) {
             #[cfg(target_arch = "x86_64")]
             if self.kernels.avx2_fma {
                 // SAFETY: DspKernels::select checked both CPU features.
-                return unsafe { simd::accumulate::<SPARSE>(self, head, active_tiles) };
+                return unsafe { simd::accumulate(self) };
             }
-            let parts = self.ring_live.len();
-            for t in 0..NUM_TILES {
-                if !self.prepare_tile(head, t, active_tiles) {
-                    continue;
+            for &(r, p) in &self.active {
+                let (x, h) = (&self.ring[r], &self.ir[p]);
+                for b in 0..BLOCK {
+                    self.fft_re[b] += x.re[b] * h.re[b] - x.im[b] * h.im[b];
+                    self.fft_im[b] += x.re[b] * h.im[b] + x.im[b] * h.re[b];
                 }
-                let b = t * TILE_BINS;
-                let range = t * parts..(t + 1) * parts;
-                let ring = &self.ring[range.clone()];
-                let ir = &self.ir[range];
-                let mut sum = FreqTile::ZERO;
-                for &(r, p) in &self.active {
-                    if SPARSE && self.ir_tiles[p] & (1 << t) == 0 {
-                        continue;
-                    }
-                    let (x, h) = (&ring[r], &ir[p]);
-                    for i in 0..TILE_BINS {
-                        sum.re[i] += x.re[i] * h.re[i] - x.im[i] * h.im[i];
-                        sum.im[i] += x.re[i] * h.im[i] + x.im[i] * h.re[i];
-                    }
-                }
-                self.fft_re.0[b..b + TILE_BINS].copy_from_slice(&sum.re);
-                self.fft_im.0[b..b + TILE_BINS].copy_from_slice(&sum.im);
             }
-        }
-
-        fn advance(&mut self) -> usize {
-            let parts = self.ring_live.len();
-            let head = self.ring_head;
-            self.ring_head = if head == 0 { parts - 1 } else { head - 1 };
-            self.active.clear();
-            head
-        }
-
-        // An empty active list alone is insufficient: a later lag may
-        // still need an old input even after multiple silent partitions.
-        pub(super) fn skip_silence(&mut self, input: &[f32]) -> bool {
-            if self.all_tiles == 0 || (self.live_blocks == 0 && silent(input)) {
-                self.advance();
-                return true;
-            }
-            false
         }
 
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
-            if self.skip_silence(input) {
-                output[..BLOCK].fill(0.0);
-                return;
-            }
-            let parts = self.ring_live.len();
-            let head = self.advance();
             // A single NaN or infinity would contaminate every bin and stay
             // in the ring for the entire response (LarpCity #5132).
             let mut nonzero = false;
-            for (dst, &sample) in self.fft_re.0[..BLOCK].iter_mut().zip(input) {
+            for (dst, &sample) in self.fft_re[..BLOCK].iter_mut().zip(input) {
                 *dst = if sample.is_finite() { sample } else { 0.0 };
                 nonzero |= *dst != 0.0;
             }
-            let was_live = self.ring_live[head];
-            self.ring_live[head] = nonzero;
-            self.live_blocks = self.live_blocks - usize::from(was_live) + usize::from(nonzero);
+            let head = self.ring_head;
+            let slot = &mut self.ring[head];
+            slot.nonzero = nonzero;
             if nonzero {
-                self.fft_re.0[BLOCK..].fill(0.0);
-                self.fft_im.0.fill(0.0);
-                fft(&mut self.fft_re.0, &mut self.fft_im.0, false, self.kernels);
-            } else if was_live {
-                for slab in self.ring.chunks_exact_mut(parts) {
-                    slab[head] = FreqTile::ZERO;
-                }
+                self.fft_re[BLOCK..].fill(0.0);
+                self.fft_im.fill(0.0);
+                fft(&mut self.fft_re, &mut self.fft_im, false, self.kernels);
+                slot.re.copy_from_slice(&self.fft_re[..BLOCK]);
+                slot.im.copy_from_slice(&self.fft_im[..BLOCK]);
+            } else {
+                slot.re.fill(0.0);
+                slot.im.fill(0.0);
             }
 
             // Even a silent block advances the ring. Older spectra may
             // still contribute a tail, including after silent IR partitions.
-            let mut active_tiles = 0;
-            for (p, r) in (head..parts).chain(0..head).enumerate() {
-                if self.ir_tiles[p] != 0 && self.ring_live[r] {
-                    active_tiles |= self.ir_tiles[p];
+            self.active.clear();
+            let history = (0..=head).rev().chain((head + 1..self.ring.len()).rev());
+            for (p, r) in history.enumerate() {
+                if self.ir[p].nonzero && self.ring[r].nonzero {
                     self.active.push((r, p));
                 }
             }
-            // Capture even when lag zero is dead: a later IR partition
-            // may need this input after several silent blocks.
-            if nonzero || active_tiles != 0 {
-                // Choose once per block. Dense impulses keep the original
-                // tight inner loop without a mask lookup for every lag.
-                if self.sparse {
-                    self.accumulate::<true>(head, active_tiles);
-                } else {
-                    self.accumulate::<false>(head, active_tiles);
-                }
-            }
-            if active_tiles == 0 {
+            self.ring_head = if head + 1 == self.ring.len() {
+                0
+            } else {
+                head + 1
+            };
+            if self.active.is_empty() {
                 output[..BLOCK].fill(0.0);
                 return;
             }
+            self.fft_re[..BLOCK].fill(0.0);
+            self.fft_im[..BLOCK].fill(0.0);
+            self.accumulate();
 
-            self.fft_re.0[BLOCK] = 0.0;
-            self.fft_im.0[BLOCK] = 0.0;
+            self.fft_re[BLOCK] = 0.0;
+            self.fft_im[BLOCK] = 0.0;
             for b in 1..BLOCK {
-                self.fft_re.0[N - b] = self.fft_re.0[b];
-                self.fft_im.0[N - b] = -self.fft_im.0[b];
+                self.fft_re[N - b] = self.fft_re[b];
+                self.fft_im[N - b] = -self.fft_im[b];
             }
 
-            fft(&mut self.fft_re.0, &mut self.fft_im.0, true, self.kernels);
+            fft(&mut self.fft_re, &mut self.fft_im, true, self.kernels);
 
             let gain_start = gains[0];
             let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
             #[cfg(target_arch = "x86_64")]
             if self.kernels.avx2_fma {
                 // SAFETY: DspKernels::select checked both CPU features.
-                return unsafe { simd::ramp(&self.fft_re.0, output, gain_start, gain_step) };
+                return unsafe { simd::ramp(&self.fft_re, output, gain_start, gain_step) };
             }
             for (i, (dst, &re)) in output[..BLOCK]
                 .iter_mut()
-                .zip(&self.fft_re.0[BLOCK..N])
+                .zip(&self.fft_re[BLOCK..N])
                 .enumerate()
             {
                 let gain = gain_start + gain_step * (i as f32);
@@ -797,41 +659,10 @@ pub mod conv {
         }
     }
 
-    fn silent(input: &[f32]) -> bool {
-        input.iter().all(|&v| v == 0.0 || !v.is_finite())
-    }
-
     #[cfg(test)]
     fn noise(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (*seed as i32) as f32 / 2147483648.0
-    }
-
-    #[test]
-    fn empty_response_and_idle_blocks_leave_fft_scratch_untouched() {
-        let mut ir = vec![0.0; N * 3];
-        for live in [false, true] {
-            if live {
-                ir[2 * N] = 0.25;
-            }
-            let mut c = Convolver::new(&ir).unwrap();
-            let mut input = [if live { -0.0 } else { 1.0 }; BLOCK];
-            input[7] = f32::NAN;
-            let mut output = [1.0; BLOCK + 1];
-            c.fft_re.0.fill(13.0);
-            c.fft_im.0.fill(17.0);
-            let capacity = c.active.capacity();
-            for _ in 0..7 {
-                c.process(&input, [1.0; 2], &mut output);
-                assert!(output[..BLOCK].iter().all(|v| *v == 0.0));
-                assert_eq!(output[BLOCK], 1.0);
-                assert_eq!(c.active.capacity(), capacity);
-            }
-            assert_eq!(c.ring_head, 2);
-            assert_eq!(c.live_blocks, 0);
-            assert!(c.fft_re.0.iter().all(|v| *v == 13.0));
-            assert!(c.fft_im.0.iter().all(|v| *v == 17.0));
-        }
     }
 
     #[test]
@@ -863,100 +694,7 @@ pub mod conv {
                     assert!(output[..BLOCK].iter().all(|&v| v == 0.0));
                 }
             }
-            for slab in c.ring.chunks_exact(c.ring_live.len()) {
-                assert!(slab[0].re.iter().chain(&slab[0].im).all(|&v| v == 0.0));
-            }
-        }
-    }
-
-    #[test]
-    fn tiled_reverb_matches_untiled_lag_order_bit_exact() {
-        // Independent partition-major history, newest first. In particular,
-        // do not derive the expected lags or tile offsets from the convolver.
-        let mut seed = 23;
-        for setting in [Some("0"), None] {
-            let kernels = DspKernels::select(setting);
-            #[cfg(target_arch = "x86_64")]
-            let fused = kernels.avx2_fma;
-            #[cfg(not(target_arch = "x86_64"))]
-            let fused = false;
-            for (parts, sparse) in [(1, false), (7, false), (33, false), (7, true), (33, true)] {
-                let mut ir: Vec<_> = (0..parts * N).map(|_| noise(&mut seed) * 0.25).collect();
-                if parts > 1 {
-                    // The first block must be captured even with no live lag.
-                    for part in ir.chunks_exact_mut(N).step_by(4) {
-                        part.fill(-0.0);
-                    }
-                }
-                if sparse {
-                    // Vary empty tiles per lag. Include the top mask bit
-                    // and frequency bands needed only by delayed lags.
-                    for (p, part) in ir.chunks_exact_mut(N).enumerate() {
-                        for (t, tile) in part.chunks_exact_mut(2 * TILE_BINS).enumerate() {
-                            if (p + t) % 3 == 0 || t == 6 {
-                                tile.fill(0.0);
-                            }
-                        }
-                    }
-                }
-                ir.push(f32::from_bits(MARKER));
-                ir.resize((parts + 1) * N + 3, 1.0);
-                let mut c = Convolver::new(&ir).unwrap();
-                assert_eq!(c.sparse, sparse);
-                c.kernels = kernels;
-                let mut history = std::collections::VecDeque::with_capacity(parts);
-                for block in 0..2 * parts + 3 {
-                    let mut input = [0.0; BLOCK];
-                    let mut xr = [0.0; N];
-                    let mut xi = [0.0; N];
-                    let live = block % 5 != 3;
-                    if live {
-                        input.fill_with(|| noise(&mut seed));
-                        xr[..BLOCK].copy_from_slice(&input);
-                        fft(&mut xr, &mut xi, false, kernels);
-                    }
-                    if history.len() == parts {
-                        history.pop_back();
-                    }
-                    history.push_front((xr, xi, live));
-                    let mut re = [0.0; N];
-                    let mut im = [0.0; N];
-                    let mut any = false;
-                    for ((xr, xi, live), h) in history.iter().zip(ir.chunks_exact(N)) {
-                        if !live || h.iter().all(|&v| v == 0.0) {
-                            continue;
-                        }
-                        any = true;
-                        for b in 0..BLOCK {
-                            let (hr, hi) = (h[2 * b], h[2 * b + 1]);
-                            if fused {
-                                re[b] = (-xi[b]).mul_add(hi, xr[b].mul_add(hr, re[b]));
-                                im[b] = xi[b].mul_add(hr, xr[b].mul_add(hi, im[b]));
-                            } else {
-                                re[b] += xr[b] * hr - xi[b] * hi;
-                                im[b] += xr[b] * hi + xi[b] * hr;
-                            }
-                        }
-                    }
-                    if any {
-                        for b in 1..BLOCK {
-                            re[N - b] = re[b];
-                            im[N - b] = -im[b];
-                        }
-                        fft(&mut re, &mut im, true, kernels);
-                    }
-                    let mut output = [0.0; BLOCK];
-                    c.process(&input, [1.0; 2], &mut output);
-                    for (i, &sample) in output.iter().enumerate() {
-                        let expected = re[BLOCK + i] * IFFT_SCALE;
-                        assert_eq!(
-                            sample.to_bits(),
-                            expected.to_bits(),
-                            "fma={fused}, parts={parts}, block={block}, sample={i}"
-                        );
-                    }
-                }
-            }
+            assert!(c.ring[0].re.iter().chain(&c.ring[0].im).all(|&v| v == 0.0));
         }
     }
 
@@ -1010,6 +748,48 @@ pub mod conv {
             }
         }
         eprintln!("max absolute PCM error {max_error:e}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "offline release benchmark, run with --ignored --nocapture"]
+    fn reverb_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let fast = DspKernels::select(None);
+        if !fast.avx2_fma {
+            return;
+        }
+        let mut seed = 17;
+        let input = std::array::from_fn(|_| noise(&mut seed));
+        for count in [32, 64] {
+            let ir: Vec<_> = (0..N * count).map(|_| noise(&mut seed) * 0.25).collect();
+            let mut c = Convolver::new(&ir).unwrap();
+            let mut output = [0.0; BLOCK];
+            let mut times = [[0.0; 7]; 2];
+            for round in 0..7 {
+                for index in [round % 2, 1 - round % 2] {
+                    c.kernels = [DspKernels::select(Some("0")), fast][index];
+                    for _ in 0..count {
+                        c.process(&input, [1.0; 2], &mut output);
+                    }
+                    assert_eq!(c.active.len(), count);
+                    let start = Instant::now();
+                    for _ in 0..512 {
+                        c.process(black_box(&input), [1.0; 2], black_box(&mut output));
+                    }
+                    times[index][round] = start.elapsed().as_secs_f64() * 1e6 / 512.0;
+                }
+            }
+            for series in &mut times {
+                series.sort_by(f64::total_cmp);
+            }
+            let [scalar, simd] = times.map(|t| t[3]);
+            eprintln!(
+                "{count} partitions: {scalar:.2} vs {simd:.2} us/block, {:.3}x",
+                scalar / simd
+            );
+        }
     }
 
     #[test]
@@ -1172,7 +952,7 @@ pub extern "system" fn XDspActivate(
         })),
         id: IDS.fetch_add(1, Ordering::Relaxed),
         asynchronous: async_mode,
-        blocks: Blocks::new(async_mode),
+        blocks: Blocks::default(),
         conv: Mutex::new(conv),
     });
     // SAFETY: checked non-null.
@@ -1214,22 +994,13 @@ pub extern "system" fn XDspSubmitCommand(
     let status = s.status.get();
     // SAFETY: only the submitting thread writes `submitted`.
     let next = unsafe { std::ptr::read_volatile(&raw const (*status).submitted) }.wrapping_add(1);
-    let mut silent = false;
     let input = if s.asynchronous {
         let copy = !command.output.is_null() && !command.input.is_null();
-        let (input, first) = s.blocks.reserve(copy, next);
-        input.map(|mut block| {
+        s.blocks.reserve(copy, next).map(|mut block| {
             // SAFETY: mono 1024-frame convolution input block.
             let raw = unsafe { std::slice::from_raw_parts(command.input, conv::BLOCK) };
-            // No predecessor and no live history: avoid the worker queue,
-            // input copy and FFT. Never block the mixer on a running FFT.
-            silent = first && s.conv.try_lock().is_ok_and(|mut c| {
-                c.as_mut().is_none_or(|c| c.skip_silence(raw))
-            });
-            if !silent {
-                block.clear();
-                block.extend_from_slice(raw);
-            }
+            block.clear();
+            block.extend_from_slice(raw);
             block
         })
     } else {
@@ -1249,12 +1020,7 @@ pub extern "system" fn XDspSubmitCommand(
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
     }
-    if silent {
-        // SAFETY: both buffers were present and the input borrow has ended,
-        // including when the title submitted an in-place convolution.
-        unsafe { std::ptr::write_bytes(job.output, 0, conv::BLOCK) };
-        finish(s, job.input, next, S_OK);
-    } else if s.asynchronous {
+    if s.asynchronous {
         if let Err(job) = workers().send(s.id as usize, job) {
             run(job);
         }
@@ -1304,10 +1070,6 @@ fn run(job: Job) {
             }
         }
     }
-    finish(s, input, ticket, result);
-}
-
-fn finish(s: &Stream, input: Option<Vec<f32>>, ticket: u32, result: HRESULT) {
     let status = s.status.get();
     // SAFETY: release fence ensures output samples are visible before `completed`.
     unsafe {
@@ -1317,65 +1079,6 @@ fn finish(s: &Stream, input: Option<Vec<f32>>, ticket: u32, result: HRESULT) {
     }
     if s.asynchronous {
         s.blocks.complete(input);
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn idle_async_dsp_completes_in_place_without_copying_or_queuing() {
-    let mut ir = [0.0; 4 * conv::BLOCK];
-    ir[2 * conv::BLOCK] = 1.0;
-    let mut stream = Stream {
-        dsp: std::ptr::null_mut(),
-        frames: conv::BLOCK as u32,
-        channels: 1,
-        status: Box::new(UnsafeCell::new(Status {
-            submitted: 0, completed: 0, reserved: 0, result: E_FAIL,
-        })),
-        id: 0,
-        asynchronous: true,
-        blocks: Blocks::new(true),
-        conv: Mutex::new(conv::Convolver::new(&ir)),
-    };
-    let mut samples = [-0.0; conv::BLOCK];
-    let mut ticket = 0;
-    for i in 1..=4 {
-        samples[0] = f32::NAN;
-        let buffer = samples.as_mut_ptr();
-        let command = Command {
-            gains: [1.0; 2], input: buffer, output: buffer, reserved: 0,
-        };
-        assert_eq!(XDspSubmitCommand(&mut stream, &command, &mut ticket), S_OK);
-        stream.blocks.drain();
-        let status = stream.status.get_mut();
-        assert_eq!((ticket, status.submitted, status.completed, status.result), (i, i, i, S_OK));
-        assert!(samples.iter().all(|v| v.to_bits() == 0));
-        let state = stream.blocks.state.lock().unwrap();
-        assert_eq!(state.spare.len(), MAX_IN_FLIGHT as usize);
-        assert!(state.spare.iter().all(Vec::is_empty));
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn overlapping_dsp_submissions_reuse_both_preallocated_buffers() {
-    let blocks = Blocks::new(true);
-    let mut original = [0; 2];
-    for i in 0..8 {
-        let (a, first) = blocks.reserve(true, i * 2);
-        let (b, next) = blocks.reserve(true, i * 2 + 1);
-        assert!(first && !next);
-        let (a, b) = (a.unwrap(), b.unwrap());
-        assert!(a.capacity() >= conv::BLOCK && b.capacity() >= conv::BLOCK);
-        let mut ptrs = [a.as_ptr() as usize, b.as_ptr() as usize];
-        ptrs.sort_unstable();
-        assert_ne!(ptrs[0], ptrs[1]);
-        if i == 0 {
-            original = ptrs;
-        }
-        assert_eq!(ptrs, original);
-        blocks.complete(Some(a));
-        blocks.complete(Some(b));
     }
 }
 
@@ -1401,12 +1104,12 @@ fn full_stream_parks_until_one_completion_and_drains_after_the_last() {
         }
     };
 
-    let mut first = blocks.reserve(true, 1).0.unwrap();
+    let mut first = blocks.reserve(true, 1).unwrap();
     first.push(0.25);
-    assert_eq!(blocks.reserve(false, 2), (None, false));
+    assert!(blocks.reserve(false, 2).is_none());
     let (sent, received) = mpsc::channel();
     let producer = Arc::clone(&blocks);
-    let submit = std::thread::spawn(move || sent.send(producer.reserve(true, 3).0).unwrap());
+    let submit = std::thread::spawn(move || sent.send(producer.reserve(true, 3)).unwrap());
     wait_for_park(2);
     blocks.complete(Some(first));
     let third = received.recv_timeout(TIMEOUT).unwrap().unwrap();

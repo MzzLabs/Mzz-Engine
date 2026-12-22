@@ -48,15 +48,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::console::Console;
 use crate::object::This;
 
 mod bias_mask;
-// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
-mod mask_combine;
-mod sanitize;
 pub mod nr;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
@@ -132,11 +130,52 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
+    resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready)
+}
+
+/// Whether the next frame reset will use an external temporal upscaler.
+/// Unlike answers(), this does not latch the initial choice or return the
+/// previous reset's backend while a live switch is pending.
+pub fn external_requested() -> bool {
+    wanted() && NOT_USED.get().is_none() && asked_upscaler() != OWN
+}
+
+/// The backend Auto would use with the runtimes already prepared for this run.
+pub fn default_upscaler() -> u32 {
+    evidence_upscaler(None, false)
+}
+
+fn resolve_upscaler(requested: u32, available: impl Fn(u32) -> bool) -> u32 {
+    match requested {
+        DEFAULT => [DLSS, FSR].into_iter().find(|&u| available(u)).unwrap_or(OWN),
+        u if available(u) => u,
         _ => OWN,
     }
+}
+
+#[test]
+fn evidence_resolves_auto_and_explicit_backends_like_play() {
+    assert_eq!(resolve_upscaler(DEFAULT, |_| true), DLSS);
+    assert_eq!(resolve_upscaler(DEFAULT, |u| u == FSR), FSR);
+    assert_eq!(resolve_upscaler(DEFAULT, |u| u == XESS), OWN);
+    assert_eq!(resolve_upscaler(DLSS, |u| u == FSR), OWN);
+    assert_eq!(resolve_upscaler(XESS, |u| u == XESS), XESS);
+    assert_eq!(resolve_upscaler(OWN, |_| true), OWN);
+}
+
+// Play has already probed the runtimes. Full only needs to probe the
+// requested candidates, once, after offline preparation has finished.
+pub(crate) fn evidence_upscaler(requested: Option<u32>, offline: bool) -> u32 {
+    if !wanted() || NOT_USED.get().is_some() {
+        return OWN;
+    }
+    resolve_upscaler(requested.unwrap_or(DEFAULT), |u| {
+        ready(u) || (offline && match u {
+            DLSS => prepare().is_ok(),
+            FSR => crate::fsr::prepare().is_ok(),
+            _ => false,
+        })
+    })
 }
 
 /// The settled output, only after the host has enlarged the write-combined
@@ -175,13 +214,11 @@ pub fn native_available() -> bool {
 const NATIVE: f32 = 0.98;
 const QUALITY: f32 = 2.0 / 3.0;
 
-/// The host upscaler's Auto choice, shared with the F10 value label:
-/// Quality (2/3) on both profiles. Series X once took Performance (0.5:
-/// 540p rendered for a 1080p display, visibly soft); an explicit
-/// `upscaler_scale` still picks any other.
+/// The host upscaler's Auto choice, shared with the F10 value label.
 pub const fn default_scale(console: Console) -> f32 {
     match console {
-        Console::SeriesS | Console::SeriesX => QUALITY,
+        Console::SeriesS => QUALITY,
+        Console::SeriesX => 0.5,
     }
 }
 
@@ -293,9 +330,9 @@ pub fn status() -> String {
             said.push("Series S native mode unavailable. Using Quality.".to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push("DLSS answers.".to_owned()),
-            FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
-            XESS => said.push(crate::xess::version().map_or("XeSS answers.".to_owned(), |v| format!("XeSS {v} answers."))),
+            DLSS => said.push("DLSS is active.".to_owned()),
+            FSR => said.push(crate::fsr::version().map_or("FSR is active.".to_owned(), |v| format!("FSR {v} is active."))),
+            XESS => said.push(crate::xess::version().map_or("XeSS is active.".to_owned(), |v| format!("XeSS {v} is active."))),
             _ => {}
         },
     }
@@ -367,6 +404,10 @@ pub fn resetting() {
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
+    if upscaler_of(asked) != DLSS {
+        // Only a DLSS dispatch would let them go, and none comes now.
+        crate::rr::release_guides();
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -405,20 +446,6 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
             );
         }
     }
-    let capped = lit_scale(width, height, scale);
-    if capped < scale {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::info!(
-                asked = scale,
-                scale = capped,
-                output = format_args!("{width}x{height}"),
-                "upscaler: the render size is held to {} pixels a side, the most the title's tiled lighting reaches                  (said once)",
-                MAX_TILES * GRID
-            );
-        }
-        scale = capped;
-    }
     let render = scaled_size(width, height, scale, upscaler_of(selected));
     // The size hook can be installed even if the mode hook failed.
     if width > 0 && render.0 > 0 && NOT_USED.get().is_none()
@@ -427,21 +454,6 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         crate::mip_bias::set_scale(Some(scale));
     }
     render
-}
-
-/// The most tiles of [`GRID`] pixels a side of the render size has. The
-/// title's tiled lighting lists a tile as `y << 8 | x`, nothing of `x`
-/// masked: tile 256 of a row is listed as tile 0 of another, so past pixel
-/// 4096 no tile is lit (ultrawide native/DLAA at 5120 wide lost its right
-/// side's lights). Ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
-const MAX_TILES: i32 = 256;
-
-/// `scale`, or the largest one that keeps both sides of the render size
-/// within [`MAX_TILES`] tiles: one scale for both, so the picture keeps its
-/// shape.
-fn lit_scale(width: i32, height: i32, scale: f32) -> f32 {
-    let longest = width.max(height).max(1) as f32;
-    scale.min((MAX_TILES * GRID) as f32 / longest)
 }
 
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
@@ -470,7 +482,7 @@ const QUERY_GPU_MEMORY: u64 = 0x0001_0008;
 const FFX_HDR: u32 = 1 << 0;
 const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const FFX_MV_JITTERED: u32 = 1 << 2;
-const FFX_DEPTH_INVERTED: u32 = 1 << 3;
+pub(crate) const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 // NGX constants (`nvsdk_ngx_defs.h`).
@@ -483,17 +495,12 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: DLSS 4's first transformer
-/// model; kept as the fallback where a runtime refuses [`PRESET_M`].
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
+/// for DLAA, Quality and Balanced.
 const PRESET_K: u32 = 11;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: DLSS 4.5's second-generation
-/// transformer, the preset requested by default (larp-more-better v0.6.3,
-/// GPL-3.0-or-later). `LARP_DLSS_PRESET` still picks any other.
+/// `..._L` and `..._M`: NVIDIA's choice for Ultra Performance and for Performance.
+const PRESET_L: u32 = 12;
 const PRESET_M: u32 = 13;
-/// `NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E` / `_F`: RR's
-/// transformer presets for the quality modes and the performance modes.
-const RR_PRESET_E: u32 = 5;
-const RR_PRESET_F: u32 = 6;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -668,7 +675,10 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
+    /// The preset asked, or `None` to choose by mode ([`sr_preset`]).
+    preset: Option<u32>,
+    /// The card computes presets L and M slowly ([`crate::overlay::advisor::without_fp8`]).
+    without_fp8: bool,
     negate_jitter: bool,
     rr_available: bool,
 }
@@ -807,84 +817,59 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-fn preset() -> u32 {
-    parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref()).unwrap_or(PRESET_M)
-}
-
-/// `LARP_DLSS_PRESET` as a preset number: a letter `A`..`O` or the number;
-/// `None` for unset or unreadable (the default, [`PRESET_M`]).
-fn parse_preset(raw: Option<&str>) -> Option<u32> {
-    let v = raw?.trim();
-    match v.parse::<u32>() {
-        Ok(n) => Some(n),
-        Err(_) => match v.to_ascii_uppercase().as_bytes() {
-            [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
-            _ => None,
-        },
+/// NvAPI_SYS_GetDriverAndBranchVersion, in hundredths (580.00 = 58000).
+pub(crate) fn driver_version() -> Option<u32> {
+    let query = crate::reflex::interface().ok()?;
+    // SAFETY: NvAPI's initialized query interface, no reference taken.
+    let ptr = unsafe { query(0x2926_AAAD) };
+    if ptr.is_null() {
+        return None;
     }
+    let mut version = 0;
+    let mut branch = [0u8; 64];
+    // SAFETY: NvU32* and NvAPI_ShortString outputs of this query.
+    let get: unsafe extern "C" fn(*mut u32, *mut u8) -> i32 = unsafe { std::mem::transmute(ptr) };
+    // SAFETY: both outputs have the sizes declared by NVAPI.
+    let status = unsafe { get(&mut version, branch.as_mut_ptr()) };
+    (status == 0 && version != 0).then_some(version)
 }
 
-/// The Super Resolution presets to make a feature with, in turn: the one
-/// asked, then (only for the default M, never an explicit user choice) K,
-/// for a DLSS runtime older than 310.4 that has no preset M.
-fn sr_presets(asked: u32, explicit: bool) -> Vec<u32> {
-    let mut presets = vec![asked];
-    if !explicit && asked == PRESET_M {
-        presets.push(PRESET_K);
-    }
-    presets
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), if any.
+fn asked_preset(value: Option<&str>) -> Option<u32> {
+    let value = value?.trim();
+    value.parse().ok().or(match value.to_ascii_uppercase().as_bytes() {
+        [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
+        _ => None,
+    })
 }
 
-fn preset_explicit() -> bool {
-    static EXPLICIT: OnceLock<bool> = OnceLock::new();
-    *EXPLICIT.get_or_init(|| parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref()).is_some())
+/// The preset for a perf-quality value: the one asked, else NVIDIA's own choice, K up to Balanced,
+/// M for Performance and L for Ultra Performance. RTX 20 and 30 cards keep K: they compute M and L
+/// without FP8, which costs more than the lower render size gains.
+fn sr_preset(asked: Option<u32>, without_fp8: bool, quality: i32) -> u32 {
+    asked.unwrap_or(match quality {
+        0 if !without_fp8 => PRESET_M,
+        3 if !without_fp8 => PRESET_L,
+        _ => PRESET_K,
+    })
 }
 
-/// RR's preset for one mode: an explicit preset everywhere, else (0, the
-/// default) E for DLAA, Ultra Quality, Quality and Balanced and F for
-/// Performance and Ultra Performance.
-const fn rr_render_preset(preset: u32, performance_mode: bool) -> u32 {
-    match (preset, performance_mode) {
-        (0, false) => RR_PRESET_E,
-        (0, true) => RR_PRESET_F,
-        (preset, _) => preset,
-    }
-}
-
-/// The six Ray Reconstruction render preset hints for `preset`
-/// (`LARP_RR_PRESET`; 0 = default): explicitly E on the quality modes and
-/// F on the performance ones, so `nvngx_dlssd.dll` does not take every mode
-/// to F. Ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
-fn rr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
-    let hi = rr_render_preset(preset, false);
-    let lo = rr_render_preset(preset, true);
-    [
-        (c"RayReconstruction.Hint.Render.Preset.DLAA", hi),
-        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", hi),
-        (c"RayReconstruction.Hint.Render.Preset.Quality", hi),
-        (c"RayReconstruction.Hint.Render.Preset.Balanced", hi),
-        (c"RayReconstruction.Hint.Render.Preset.Performance", lo),
-        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", lo),
-    ]
-}
-
-/// Whether NGX perf-quality value `quality` ([`perf_quality`]) is a
-/// performance mode: MaxPerf (0) or UltraPerformance (3).
-const fn performance_mode(quality: i32) -> bool {
-    matches!(quality, 0 | 3)
-}
+/// The preset of the last Super Resolution feature made; 0 before the first.
+static SR_PRESET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn preset_name(preset: u32) -> String {
     match preset {
-        0 => "default".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
     }
 }
 
 pub(crate) fn active_preset() -> Option<String> {
-    NGX.get().filter(|_| upscaler() == DLSS).map(|ngx| preset_name(ngx.preset))
+    let ngx = NGX.get().filter(|_| upscaler() == DLSS)?;
+    Some(preset_name(match SR_PRESET.load(Relaxed) {
+        0 => sr_preset(ngx.preset, ngx.without_fp8, perf_quality(f32::from_bits(selection() as u32))),
+        made => made,
+    }))
 }
 
 /// NGX searches the executable and the optional model directory. An
@@ -907,7 +892,7 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    if !larp_shader::emit::host_nvidia() {
+    if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
         return Err("DLSS requires an NVIDIA adapter".to_owned());
     }
     let (module, core) = load_core()?;
@@ -1019,7 +1004,8 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let preset = asked_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref());
+    let without_fp8 = crate::overlay::advisor::without_fp8();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         allocate,
@@ -1032,13 +1018,14 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
+        without_fp8,
         negate_jitter,
         rr_available,
     });
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset.map_or_else(|| "by mode".to_owned(), preset_name),
         if rr_available { "available" } else { "unavailable" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
@@ -1053,6 +1040,14 @@ pub fn mode_picked(picked: u32, answered: u32) {
         tracing::debug!(picked, answered, "upscaler: the title's mode pick answered with FidelityFX in place of its own, run by DLSS or FSR");
     }
     FORCED.fetch_add(u64::from(picked != answered), Relaxed);
+}
+
+// Count actual RR handles, including in-flight holds during a rebuild.
+// Capability discovery alone cannot guarantee that NGX created a feature.
+static LIVE_RR: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn rr_resident() -> bool {
+    LIVE_RR.load(Relaxed) != 0 && crate::rr::ready()
 }
 
 /// A DLSS feature and the parameter map it is evaluated with. Released
@@ -1086,6 +1081,9 @@ impl Drop for Feature {
             }
             (ngx.destroy)(self.params as *mut Params);
         }
+        if self.packed.is_some() {
+            LIVE_RR.fetch_sub(1, Relaxed);
+        }
         RELEASED.fetch_add(1, Relaxed);
     }
 }
@@ -1098,6 +1096,8 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
+    // Publish the output and both clocks as a single snapshot.
+    last_rr: Mutex<Option<RrPicture>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -1259,6 +1259,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
+        last_rr: Mutex::new(None),
         fsr,
         xess,
     };
@@ -1288,16 +1289,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    let mut ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
-    for slot in [&mut ctx.feature, &mut ctx.rr_feature] {
-        if let Some(feature) = slot.get_mut().unwrap_or_else(|e| e.into_inner()).feature.take() {
-            retire_feature(feature);
-        }
-    }
-    drop(ctx);
-    // Fence-retired; the next combine remakes the ring.
-    mask_combine::clear();
-    sanitize::clear();
+    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1471,33 +1463,39 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    // Each preset to try, in turn, with its six hints: RR's split E/F
-    // (one try), or SR's asked preset then K for a runtime without M.
-    let tries: Vec<(u32, [(&'static std::ffi::CStr, u32); 6])> = if let Some(is_packed) = packed {
+    let (feature_id, hints, preset_val) = if let Some(is_packed) = packed {
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_i32(c"DLSS.Roughness.Mode", i32::from(is_packed));
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
-        let preset = crate::rr::preset();
-        vec![(rr_render_preset(preset, performance_mode(quality)), rr_preset_hints(preset))]
+        (
+            NGX_FEATURE_SUPER_SAMPLING_DENOISING,
+            [
+                c"RayReconstruction.Hint.Render.Preset.DLAA",
+                c"RayReconstruction.Hint.Render.Preset.Quality",
+                c"RayReconstruction.Hint.Render.Preset.Balanced",
+                c"RayReconstruction.Hint.Render.Preset.Performance",
+                c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
+                c"RayReconstruction.Hint.Render.Preset.UltraQuality",
+            ],
+            crate::rr::preset(),
+        )
     } else {
-        sr_presets(ngx.preset, preset_explicit())
-            .into_iter()
-            .map(|p| {
-                (
-                    p,
-                    [
-                        (c"DLSS.Hint.Render.Preset.DLAA", p),
-                        (c"DLSS.Hint.Render.Preset.Quality", p),
-                        (c"DLSS.Hint.Render.Preset.Balanced", p),
-                        (c"DLSS.Hint.Render.Preset.Performance", p),
-                        (c"DLSS.Hint.Render.Preset.UltraPerformance", p),
-                        (c"DLSS.Hint.Render.Preset.UltraQuality", p),
-                    ],
-                )
-            })
-            .collect()
+        (
+            NGX_FEATURE_SUPER_SAMPLING,
+            [
+                c"DLSS.Hint.Render.Preset.DLAA",
+                c"DLSS.Hint.Render.Preset.Quality",
+                c"DLSS.Hint.Render.Preset.Balanced",
+                c"DLSS.Hint.Render.Preset.Performance",
+                c"DLSS.Hint.Render.Preset.UltraPerformance",
+                c"DLSS.Hint.Render.Preset.UltraQuality",
+            ],
+            sr_preset(ngx.preset, ngx.without_fp8, quality),
+        )
     };
-    let feature_id = if packed.is_some() { NGX_FEATURE_SUPER_SAMPLING_DENOISING } else { NGX_FEATURE_SUPER_SAMPLING };
+    for hint in hints {
+        map.set_u32(hint, preset_val);
+    }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
@@ -1511,28 +1509,8 @@ fn make_feature(
     } else {
         "right before the DLSS feature is made"
     });
-    let mut result = 0xBAD0_0000;
-    let mut preset_val = tries.first().map_or(0, |t| t.0);
-    for (i, (preset, hints)) in tries.iter().enumerate() {
-        for (hint, value) in hints {
-            map.set_u32(hint, *value);
-        }
-        handle = std::ptr::null_mut();
-        preset_val = *preset;
-        // SAFETY: an open host list, a map of the core's and its out pointer.
-        result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
-        if succeeded(result) && !handle.is_null() {
-            break;
-        }
-        if let Some((next, _)) = tries.get(i + 1) {
-            tracing::warn!(
-                result = format_args!("{result:#x}"),
-                preset = preset_name(*preset),
-                next = preset_name(*next),
-                "DLSS: the runtime refused this preset (a DLSS runtime older than 310.4 has no preset M); trying the next"
-            );
-        }
-    }
+    // SAFETY: an open host list, a map of the core's and its out pointer.
+    let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
     memory(if packed.is_some() {
         "right after the DLSS Ray Reconstruction feature is made"
     } else {
@@ -1545,7 +1523,10 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
-    if packed.is_none() {
+    if packed.is_some() {
+        LIVE_RR.fetch_add(1, Relaxed);
+    } else {
+        SR_PRESET.store(preset_val, Relaxed);
         // Count successful SR creation (including standby) from the start
         // of the request, so a slow NGX call cannot hide a quick fallback.
         SR_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).created(started);
@@ -1652,38 +1633,23 @@ fn ensure_feature(
     };
     slot.refused = feature.is_none().then_some(request);
     let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock: deferred until
-    // the submissions running now have finished, so `ReleaseFeature` never
-    // frees scratch memory a list on the card still reads.
+    // Dropping the last share calls NGX and takes its lock.
     drop(slot);
-    if let Some(old) = old {
-        retire_feature(old);
-    }
+    drop(old);
     (feature, true)
 }
 
 // Decide and detach under the same lock as ensure_feature. Drop the share
 // outside it: the last share calls NGX, and submitted lists hold their own.
-fn release_idle<T: 'static>(slot: &Mutex<FeatureSlot<T>>, release: impl FnOnce(&mut SrIdle) -> bool) -> bool {
+fn release_idle<T>(slot: &Mutex<FeatureSlot<T>>, release: impl FnOnce(&mut SrIdle) -> bool) -> bool {
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
     if slot.feature.is_none() || !release(&mut slot.idle) {
         return false;
     }
     let feature = slot.feature.take();
     drop(slot);
-    if let Some(feature) = feature {
-        retire_feature(feature);
-    }
+    drop(feature);
     true
-}
-
-/// Lets an NGX feature's share go only once the submissions running now
-/// have finished ([`crate::host::retire`]): the last share's drop calls
-/// `ReleaseFeature`, which frees the feature's scratch memory at once.
-/// Lists still being recorded hold their own share. Ported from
-/// larp-more-better v0.6.3 (GPL-3.0-or-later).
-fn retire_feature<T: 'static>(feature: Arc<T>) {
-    crate::host::retire(feature);
 }
 
 fn sr_override(value: &str) -> Option<bool> {
@@ -1691,6 +1657,40 @@ fn sr_override(value: &str) -> Option<bool> {
         "1" | "true" | "on" | "yes" => Some(true),
         "0" | "false" | "off" | "no" => Some(false),
         _ => None,
+    }
+}
+
+/// Dispatch limit for a brief RR miss while SR is released (0 disables).
+/// A separate two-present limit applies even with a larger override.
+fn rr_hold_frames() -> u32 {
+    static FRAMES: OnceLock<u32> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("LARP_RR_HOLD_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(8)
+            .min(60)
+    })
+}
+
+static RR_HELD: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct RrPicture {
+    dispatch: u64,
+    last_rr_present: u64,
+    output: usize,
+}
+
+impl RrPicture {
+    fn can_hold(self, hold: u64, dispatch: u64, present: u64, output: usize, rr_ready: bool, sr_resident: bool) -> bool {
+        // A loading screen can present hundreds of frames without a single
+        // upscale dispatch. Never extend either window on a held picture.
+        rr_ready
+            && !sr_resident
+            && output == self.output
+            && dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=hold).contains(&gap))
+            && present.checked_sub(self.last_rr_present).is_some_and(|gap| gap <= 2)
     }
 }
 
@@ -1705,23 +1705,84 @@ fn keep_sr_with_rr() -> Option<bool> {
 // the whole session, independently of each slot's consecutive RR frames.
 enum SrBackoff {
     Armed,
-    Released(Instant),
-    Disabled,
+    /// Released at `at`; a return within 15 s holds SR for `hold`.
+    Released { at: Instant, hold: Duration },
+    /// A quick fallback recreated SR at `since`. Keep it for a bounded
+    /// interval before releasing it again when room is short.
+    Held { since: Instant, hold: Duration },
 }
 
+/// The first hold after a quick return; each further quick return doubles
+/// it, up to [`SR_HOLD_MOST`]. A slow return starts again from here.
+const SR_HOLD_LEAST: Duration = Duration::from_secs(60);
+const SR_HOLD_MOST: Duration = Duration::from_secs(600);
+
 static SR_BACKOFF: Mutex<SrBackoff> = Mutex::new(SrBackoff::Armed);
+
+#[derive(Clone, Copy)]
+struct SrMemory {
+    figures: Option<crate::cardmem::Figures>,
+    pressure: u32,
+}
+
+impl SrMemory {
+    fn fresh() -> Self {
+        Self {
+            figures: crate::cardmem::fresh_figures(),
+            pressure: crate::cardmem::pressure_level(),
+        }
+    }
+
+    fn valid(self) -> Option<crate::cardmem::Figures> {
+        crate::cardmem::pressure_figures(self.figures)
+    }
+}
 
 impl SrBackoff {
     const RECREATE_WINDOW: Duration = Duration::from_secs(15);
 
     fn created(&mut self, started: Instant) {
-        if let Self::Released(released) = *self && let Some(elapsed) = started.checked_duration_since(released) {
+        if let Self::Released { at, hold } = *self && let Some(elapsed) = started.checked_duration_since(at) {
             if elapsed < Self::RECREATE_WINDOW {
-                *self = Self::Disabled;
-                tracing::info!("DLSS: SR needed again soon after release, keeping it resident for this session");
+                *self = Self::Held { since: started, hold };
+                tracing::info!(
+                    hold_s = hold.as_secs(),
+                    "DLSS: SR needed again soon after release, holding it for up to {} s",
+                    hold.as_secs()
+                );
             } else {
                 *self = Self::Armed;
             }
+        }
+    }
+
+    /// Return the next hold only if this sample warrants releasing SR.
+    fn next_hold(&self, now: Instant, memory: SrMemory) -> Option<Duration> {
+        let figures = memory.valid();
+        let over_target = figures.is_some_and(|m| m.used > m.target());
+        // A title-pool refusal alone can raise pressure to level 4 even
+        // when the card has ample room for the resident fallback.
+        if !over_target && figures.is_some_and(|m| keep_sr_room(m.budget, m.used)) {
+            return None;
+        }
+        if over_target || memory.pressure >= crate::cardmem::MOST_PRESSURE {
+            // Protect quick recreations through brief fades. A pressure-driven
+            // eviction must not lengthen the next hold.
+            if let Self::Held { since, .. } = *self
+                && now.saturating_duration_since(since) < Self::RECREATE_WINDOW
+            {
+                return None;
+            }
+            return Some(SR_HOLD_LEAST);
+        }
+        // Without a usable budget, wait for the next sample.
+        figures?;
+        match *self {
+            Self::Held { since, hold } => {
+                (now.saturating_duration_since(since) >= hold).then_some((hold * 2).min(SR_HOLD_MOST))
+            }
+            Self::Released { hold, .. } => Some(hold),
+            Self::Armed => Some(SR_HOLD_LEAST),
         }
     }
 }
@@ -1742,7 +1803,7 @@ impl SrIdle {
         keep: Option<bool>,
         now: Instant,
         backoff: &Mutex<SrBackoff>,
-        room: impl FnOnce() -> bool,
+        sample: impl FnOnce() -> SrMemory,
     ) -> bool {
         if let Some(keep) = keep {
             return !keep;
@@ -1758,21 +1819,17 @@ impl SrIdle {
         }
         // Recheck a retained feature at most once per grace interval.
         *self = Self::default();
+        let memory = sample();
         let mut backoff = backoff.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*backoff, SrBackoff::Disabled) || room() {
+        let Some(hold) = backoff.next_hold(now, memory) else {
             return false;
-        }
-        *backoff = SrBackoff::Released(now);
+        };
+        *backoff = SrBackoff::Released { at: now, hold };
         true
     }
 }
 
-// VODKA v0.8.0 #3238 (GPL-3.0-or-later): a resident feature needs less spare
-// memory than a speculative creation, but an unused SR while RR runs is
-// 150-300 MiB that 8 GB and tight 12 GB cards need for the title. Below a
-// 10 GiB budget, or with less than 1 GiB spare, it goes after three seconds of
-// steady RR; a fallback within 15 s keeps it for the session ([`SrBackoff`]),
-// and `LARP_DLSS_KEEP_SR=1` keeps it always.
+// A resident feature needs less spare memory than a speculative creation.
 fn keep_sr_room(budget: u64, used: u64) -> bool {
     budget >= 10 << 30 && budget.saturating_sub(used) >= 1 << 30
 }
@@ -1790,15 +1847,16 @@ fn prewarm_room(budget: u64, used: u64) -> bool {
     budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
 }
 
-// VODKA v0.8.0 #3238: a fresh RR context can briefly have room for a standby
-// just after we released SR. Creating it now would disable auto-release for
-// the whole session without a single SR fallback. Real SR requests bypass this.
-fn should_prewarm_sr(budget: u64, used: u64, now: Instant, backoff: &Mutex<SrBackoff>) -> bool {
-    if !prewarm_room(budget, used) {
+// A fresh RR context can briefly have room for a standby just after we
+// released SR. Speculative creation must not trigger a hold without a
+// real fallback. Real SR requests bypass this gate.
+fn should_prewarm_sr(memory: SrMemory, now: Instant, backoff: &Mutex<SrBackoff>) -> bool {
+    let Some(m) = memory.valid() else { return false };
+    if memory.pressure != 0 || m.used > m.target() || !prewarm_room(m.budget, m.used) {
         return false;
     }
     let state = backoff.lock().unwrap_or_else(|e| e.into_inner());
-    !matches!(*state, SrBackoff::Released(at)
+    !matches!(*state, SrBackoff::Released { at, .. }
         if now.saturating_duration_since(at) < SrBackoff::RECREATE_WINDOW)
 }
 
@@ -1879,28 +1937,6 @@ fn set_eval_common(
     map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
 }
 
-/// A dispatch's scalar inputs as the evaluation takes them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Sanitized {
-    jitter: [f32; 2],
-    scale: [f32; 2],
-    frame_ms: f32,
-    pre_exposure: f32,
-}
-
-/// The title's jitter, motion vector scale, frame time and pre-exposure
-/// with every non-finite value replaced (larp-more-better v0.6.3,
-/// GPL-3.0-or-later): jitter 0, a scale of 0 or non-finite 1, a frame time
-/// below 0 or non-finite 16.667 ms, a pre-exposure not finite and above 0 1.
-fn sanitize_inputs(jitter: [f32; 2], scale: [f32; 2], frame_ms: f32, pre_exposure: f32) -> Sanitized {
-    Sanitized {
-        jitter: jitter.map(|j| if j.is_finite() { j } else { 0.0 }),
-        scale: scale.map(|s| if s.is_finite() && s != 0.0 { s } else { 1.0 }),
-        frame_ms: if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 },
-        pre_exposure: sanitize_pre_exposure(pre_exposure),
-    }
-}
-
 /// The title's pre-exposure where DLSS can use it (finite and above 0),
 /// else 1: a NaN, an infinity, a 0 or a negative one would darken or blank
 /// the picture DLSS hands back.
@@ -1920,7 +1956,7 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     resolved_input(list, resource, crate::resource::alias_of(resource))
 }
 
-pub(crate) fn resolved_input<'a>(
+fn resolved_input<'a>(
     list: &crate::host::HostList,
     resource: This,
     source: Option<This>,
@@ -1965,11 +2001,72 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 const MASK_READ: u32 = 0x40; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
 const MASK_OFFSET: usize = 0xD8;
 const MASK_STATE: usize = MASK_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
-const _: () = assert!(MASK_STATE == 0x100);
-// The title's transparency/composition mask (rain, particles, vehicle glass), as LMB v0.7.0 reads it.
-const TRANSPARENCY_OFFSET: usize = 0x108;
+const TRANSPARENCY_OFFSET: usize = MASK_OFFSET + std::mem::size_of::<crate::ffx::Resource>();
 const TRANSPARENCY_STATE: usize = TRANSPARENCY_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
-const _: () = assert!(TRANSPARENCY_STATE == 0x130);
+const _: () = assert!(MASK_STATE == 0x100 && TRANSPARENCY_OFFSET == 0x108 && TRANSPARENCY_STATE == 0x130);
+
+fn combine_rr_masks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // Preserve the diagnostic modes that isolate each source.
+        bias_mask::use_title() && crate::enabled_by_default("LARP_DLSS_MASK_COMBINE")
+            && !std::env::var("LARP_DLSS_BIAS_MASK").is_ok_and(|s| s.trim().eq_ignore_ascii_case("title"))
+    })
+}
+
+fn rr_mask_format(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    render: [u32; 2],
+) -> Option<DXGI_FORMAT> {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1 || desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        || desc.Width < u64::from(render[0]) || desc.Height < render[1]
+    {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R8_TYPELESS | DXGI_FORMAT_R8_UNORM => Some(DXGI_FORMAT_R8_UNORM),
+        DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT => Some(desc.Format),
+        _ => None,
+    }
+}
+
+/// Only substitute the converted mask when glass adds a readable input
+/// and the conversion can preserve any existing title mask. Otherwise
+/// NGX receives the original title resource, even for an unsupported SRV.
+fn rr_mask_pair<T, U>(reactive: Option<T>, glass: Option<T>, view: impl Fn(T) -> Option<U>) -> Option<[Option<U>; 2]> {
+    let glass = view(glass?)?;
+    let title = match reactive {
+        Some(texture) => Some(view(texture)?),
+        None => None,
+    };
+    Some([title, Some(glass)])
+}
+
+pub(crate) type RrMasks = [Option<(ID3D12Resource, DXGI_FORMAT)>; 2];
+
+// The synchronous guide gather can fall back before reaching conversion.
+// Limit the two extra inputs to this call on this recording thread. Never
+// carry them into another list, including on early return or nested gathers.
+thread_local! {
+    static RR_MASKS: std::cell::Cell<RrMasks> = const { std::cell::Cell::new([None, None]) };
+}
+
+fn with_rr_masks<T>(masks: RrMasks, gather: impl FnOnce() -> T) -> T {
+    struct Restore(RrMasks);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RR_MASKS.set(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(RR_MASKS.replace(masks));
+    gather()
+}
+
+pub(crate) fn take_rr_masks() -> RrMasks {
+    RR_MASKS.take()
+}
 
 /// RR and its SR fallback borrow the same title texture. Restore the
 /// producer's layout once, including on a failed fallback's early return.
@@ -2038,20 +2135,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
-    let title_transparency = resource(TRANSPARENCY_OFFSET);
     let jitter = signed_jitter(
         [read(desc, 0x168), read(desc, 0x16C)],
         dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
     );
-    let raw_scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
+    let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
-    let raw_frame_ms: f32 = read(desc, 0x190);
-    let raw_pre_exposure: f32 = read(desc, 0x194);
-    // Sanitize non-finite inputs before any evaluation so a single NaN or
-    // infinity cannot poison temporal history (pink/white blobs).
-    let Sanitized { jitter, scale, frame_ms, pre_exposure } =
-        sanitize_inputs(jitter, raw_scale, raw_frame_ms, raw_pre_exposure);
+    let frame_ms: f32 = read(desc, 0x190);
+    let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() {
@@ -2098,10 +2190,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             resources: [color, depth, vectors, exposure, out].map(|r| r as usize),
             sizes: [render[0], render[1], upscale[0], upscale[1]],
             reset,
-            sound: [raw_pre_exposure.is_finite() && raw_pre_exposure > 0.0, raw_frame_ms.is_finite() && raw_frame_ms > 0.0],
+            sound: [pre_exposure.is_finite() && pre_exposure > 0.0, frame_ms.is_finite() && frame_ms > 0.0],
         },
-        raw_pre_exposure,
-        raw_frame_ms,
+        pre_exposure,
+        frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
@@ -2167,13 +2259,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     if reset {
-        crate::rr::reset_guides(Some(crate::queue::presented() + 1));
+        crate::rr::gbuffer::camera_cut(crate::queue::presented() + 1);
     }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
-        let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
+        let depth_res = input_resource(list, depth).cloned();
+        let raw_of = |r: &Option<ID3D12Resource>| r.as_ref().map(Interface::as_raw);
+        let found = (raw_of(&color_res), raw_of(&depth_res), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -2189,46 +2283,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        // Tequila 0.4.3: DLSS reads clean copies of the colour and the motion
-        // vectors; a NaN/Inf texel there spreads through DLSS's history into
-        // the black squares seen below Native and in the sky. Both are
-        // cleaned in one pass (one flush, one heap bind, one state reset).
-        let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
-        let (clean_color, clean_vectors) = sanitize::record_pair(list, state, color, render, vectors, vector_area);
-        let color = clean_color.unwrap_or(color);
-        let vectors = clean_vectors.unwrap_or(vectors);
         let exposure = input(list, exposure);
         let mask_state = (bias_mask::use_title()
             && !title_mask.is_null()
             && crate::resource::host_side(title_mask).is_some())
             .then(|| read::<u32>(desc, MASK_STATE));
         let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
-        let (reactive_tex, restore_mask) = reactive_input(
+        let (title_reactive, restore_mask) = reactive_input(
             mask_state,
             mask_alias.is_some(),
             |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
             || resolved_input(list, title_mask, mask_alias),
         );
-        // LMB v0.7.0 `mask_combine`: with a distinct transparency/composition
-        // mask, bind the DLSS guide's binary `max(reactive, transparency) >= 0.5`.
-        let transparency_state = (bias_mask::use_title()
-            && mask_combine::enabled()
-            && !title_transparency.is_null()
-            && title_transparency != title_mask
-            && crate::resource::host_side(title_transparency).is_some())
-        .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
-        let transparency_alias = transparency_state.and_then(|_| crate::resource::alias_of(title_transparency));
-        let (transparency_tex, restore_transparency) = reactive_input(
-            transparency_state,
-            transparency_alias.is_some(),
-            |from, to| crate::barriers::title_transition(list, title_transparency as usize, u32::MAX, from, to),
-            || resolved_input(list, title_transparency, transparency_alias),
-        );
-        let combined = transparency_tex.and_then(|transparency| {
-            mask_combine::record(list, state, reactive_tex, Some(transparency), render, ctx.max_render)
-        });
-        let reactive = combined.or_else(|| reactive_tex.map(ID3D12Resource::as_raw));
-        let restore_masks = (restore_mask, restore_transparency);
+        let reactive = title_reactive.map(Interface::as_raw);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -2246,19 +2313,31 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
-        let depth_res = crate::resource::host_resource(title_depth);
-        let rr_depth = crate::rr::DepthGuide::of(depth_res, planes, depth_inverted);
-        // Tequila 0.4.4: a refused RR request stays refused until the request
-        // changes (`ensure_feature`), so its guides are not converted (five
-        // render-size passes) only to be dropped every frame.
-        let rr_refused = crate::rr::ready() && {
-            let rr_request = FeatureRequest { packed: crate::rr::packed(), ..request };
-            ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).refused == Some(rr_request)
-        };
-        if rr_refused {
-            crate::rr::refused_for_now();
-        }
-        let guides = if rr_refused { None } else { crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), rr_depth) };
+        let combine = crate::rr::ready() && combine_rr_masks();
+        let transparency = resource(TRANSPARENCY_OFFSET);
+        // A repeated resource already has the reactive input's transition.
+        let state_glass = (combine && transparency != title_mask && !transparency.is_null()
+            && crate::resource::host_side(transparency).is_some())
+            .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
+        let glass_alias = state_glass.and_then(|_| crate::resource::alias_of(transparency));
+        let (glass, restore_glass) = reactive_input(
+            state_glass,
+            glass_alias.is_some(),
+            |from, to| crate::barriers::title_transition(list, transparency as usize, u32::MAX, from, to),
+            || resolved_input(list, transparency, glass_alias),
+        );
+        let masks = rr_mask_pair(title_reactive, glass, |texture| {
+            // SAFETY: the dispatch owns its title resources throughout recording.
+            let format = rr_mask_format(&unsafe { texture.GetDesc() }, render)?;
+            Some((texture.clone(), format))
+        });
+        let combining = masks.is_some();
+        let guides = with_rr_masks(masks.unwrap_or_default(), || {
+            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref())
+        });
+        // Only the conversion reads the transparency texture. SR retains
+        // the original reactive input even if RR creation or evaluation fails.
+        drop(restore_glass);
         if let Some(guides) = guides {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
@@ -2268,7 +2347,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let wtv = guides.view.map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                 let rr_reset = reset || crate::rr::switching(true);
-                let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
+                let generated = guides.reactive.as_ref().map(Interface::as_raw);
+                let title = if combining { generated.or(reactive) } else { reactive };
+                let rr_reactive = bias_mask::for_dispatch(true, title, generated);
                 let result = {
                     let _held = lock();
                     evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
@@ -2282,30 +2363,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                         map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                         map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                        list.flush_pending_barriers();
                         // SAFETY: open host list, live RR feature, guide textures and parameter map.
                         unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
                     })
                 };
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
-                evaluated_reset = result.map_err(|code| {
-                    crate::raw_shadows::stopped();
-                    crate::rr::eval_failed(code)
-                }).ok();
+                evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
                 if evaluated_reset.is_some() {
+                    *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(RrPicture {
+                        dispatch,
+                        last_rr_present: crate::queue::presented(),
+                        output: out as usize,
+                    });
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
-                        idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, || {
-                            crate::cardmem::fresh_figures().is_some_and(|m| keep_sr_room(m.budget, m.used))
-                        })
+                        idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, SrMemory::fresh)
                     }) {
                         tracing::info!("DLSS: released idle SR while RR is active");
                     } else if keep != Some(false) && made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
-                            && crate::cardmem::fresh_figures().is_some_and(|m| {
-                                should_prewarm_sr(m.budget, m.used, Instant::now(), &SR_BACKOFF)
-                            })
+                            && should_prewarm_sr(SrMemory::fresh(), Instant::now(), &SR_BACKOFF)
                         {
                             let standby = {
                                 let _held = lock();
@@ -2320,35 +2400,60 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             }
                         }
                     }
-                    crate::raw_shadows::took(true);
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
-                } else {
-                    // A failed RR evaluation may have recorded partial UAV writes
-                    // to the same output that SR will use on this list.
-                    // SAFETY: query the live host device before recording the retry.
-                    if !crate::host::host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok()) {
-                        return;
-                    }
-                    crate::barriers::compute_uav(list);
                 }
             } else {
                 if made || guides.converted {
                     state.after_foreign(list);
                 }
-                crate::raw_shadows::stopped();
                 crate::rr::creation_failed();
             }
         }
 
         if evaluated_reset.is_none() {
-            if !crate::rr::ready() {
-                if release_idle(&ctx.rr_feature, |_| true) {
-                    crate::raw_shadows::stopped();
-                    crate::rr::release_guides();
-                } else {
-                    crate::rr::release_unused_targets();
+            let last_rr = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = last_rr {
+                let sr_resident = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
+                let present = crate::queue::presented();
+                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, crate::rr::ready(), sr_resident) {
+                    let held = RR_HELD.fetch_add(1, Relaxed) + 1;
+                    if held <= 5 || held.is_multiple_of(100) {
+                        tracing::info!(
+                            held,
+                            presents_since_rr = present - last.last_rr_present,
+                            "DLSS: held the last Ray Reconstruction picture for a brief miss"
+                        );
+                    }
+                    // No new motion inputs. Follow the missed-upscale path below.
+                    return;
                 }
+            }
+            // A brief hold has first refusal. For longer menu gaps write a
+            // fresh picture into the same target as NGX, keeping RR history
+            // untouched and sharing sharpening and frame generation below.
+            if last_rr.is_some() && crate::rr::menu_frame()
+                && ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
+                && let Some(color) = color_res.as_ref()
+            {
+                // SAFETY: the list holds the colour input throughout dispatch.
+                let own = unsafe { color.GetDesc() }.Format;
+                let format = if crate::rr::typeless(own.0 as u32) {
+                    crate::resource::view_format(title_color)
+                        .map_or(own, |f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32))
+                } else {
+                    own
+                };
+                if crate::sharpen::plain_upscale(list, color, format, dlss_out, render, upscale) {
+                    state.after_foreign(list);
+                    evaluated_reset = Some(reset);
+                }
+            }
+        }
+
+        if evaluated_reset.is_none() {
+            if !crate::rr::ready() && release_idle(&ctx.rr_feature, |_| true) {
+                crate::rr::release_guides();
             }
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, request);
             let Some(feature) = feature else {
@@ -2366,6 +2471,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 evaluate_with_history(&feature.last_evaluated, dispatch, sr_reset, |reset| {
                     set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive.unwrap_or(std::ptr::null_mut()));
+                    list.flush_pending_barriers();
                     // SAFETY: an open host list, a live feature and its map.
                     unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
                 })
@@ -2374,12 +2480,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             list.hold(Box::new(feature));
             evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
             if evaluated_reset.is_some() {
-                crate::raw_shadows::took(false);
                 crate::rr::took(false);
             }
         }
 
-        drop(restore_masks);
+        drop(restore_mask);
         if let Some(reset) = evaluated_reset {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -2505,7 +2610,7 @@ mod tests {
     }
 
     use super::{
-        Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SrBackoff, SrIdle, XESS,
+        Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SR_HOLD_MOST, SrBackoff, SrIdle, SrMemory, XESS,
         feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
@@ -2569,6 +2674,53 @@ mod tests {
         let sr = AtomicU64::new(5);
         assert_eq!(evaluate_with_history(&sr, 6, false, |_| FAILED), Err(FAILED));
         assert_eq!(evaluate_with_history(&sr, 7, false, |_| 1), Ok(true));
+    }
+
+    #[test]
+    fn rr_mask_views_require_readable_single_sample_textures_covering_render() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920, Height: 1080, DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Format: DXGI_FORMAT_R8_TYPELESS,
+            ..Default::default()
+        };
+        let view = |d| super::rr_mask_format(&d, [1920, 1080]);
+        assert_eq!(view(desc), Some(DXGI_FORMAT_R8_UNORM));
+        for d in [
+            D3D12_RESOURCE_DESC { Width: 1919, ..desc },
+            D3D12_RESOURCE_DESC { Height: 720, ..desc },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..desc },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ..desc },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UINT, ..desc },
+        ] {
+            assert_eq!(view(d), None);
+        }
+    }
+
+    #[test]
+    fn rr_mask_pair_never_replaces_an_unreadable_title_mask_with_glass() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let view = |format| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1280, Height: 720, DepthOrArraySize: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Format: format,
+                ..Default::default()
+            };
+            super::rr_mask_format(&desc, [1280, 720])
+        };
+        let title = Some(DXGI_FORMAT_R16_FLOAT);
+        let glass = Some(DXGI_FORMAT_R8_UNORM);
+        let invalid = Some(DXGI_FORMAT_R8_UINT);
+        assert_eq!(super::rr_mask_pair(invalid, glass, view), None);
+        assert_eq!(super::rr_mask_pair(title, invalid, view), None);
+        assert_eq!(super::rr_mask_pair(title, None, view), None);
+        assert_eq!(super::rr_mask_pair(title, glass, view), Some([title, glass]));
+        assert_eq!(super::rr_mask_pair(None, glass, view), Some([None, glass]));
     }
 
     #[test]
@@ -2683,11 +2835,11 @@ mod tests {
                     TAKEN.store(selection, Relaxed);
                     f32::from_bits(selection as u32)
                 };
-                assert_eq!(take(), QUALITY);
+                assert_eq!(take(), if series_s { QUALITY } else { 0.5 });
                 let (w, h, expected) = if series_s {
                     (1920, 1080, (1280, 720))
                 } else {
-                    (3840, 2160, (2560, 1440))
+                    (3840, 2160, (1920, 1088))
                 };
                 assert_eq!(render_size(w, h), expected);
                 for explicit in [0.77, 2.0 / 3.0, 0.58, 1.0 / 3.0, 0.5] {
@@ -2701,19 +2853,8 @@ mod tests {
                     assert_eq!(take(), 1.0);
                 }
                 ask_scale(None);
-                assert_eq!(take(), QUALITY);
+                assert_eq!(take(), if series_s { QUALITY } else { 0.5 });
                 assert_eq!(render_size(w, h), expected);
-            }
-        }
-    }
-
-    #[test]
-    fn both_profiles_default_to_quality_not_performance() {
-        for console in [Console::SeriesS, Console::SeriesX] {
-            assert_eq!(super::default_scale(console), QUALITY);
-            for backend in [DLSS, FSR, XESS] {
-                let selection = super::request_for(console, backend, super::DEFAULT, Some((1920, 1080)));
-                assert_eq!(f32::from_bits(selection as u32), QUALITY, "{console:?} {backend}");
             }
         }
     }
@@ -2846,16 +2987,23 @@ mod tests {
         }
     }
 
+    fn sr_memory(budget: u64, used: u64, pressure: u32) -> SrMemory {
+        SrMemory {
+            figures: Some(crate::cardmem::Figures { budget, system: budget.max(16 << 30), used }),
+            pressure,
+        }
+    }
+
     #[test]
     fn sr_on_8gb_requires_three_seconds_of_consecutive_rr_before_release() {
-        use super::{Arc, FeatureSlot, keep_sr_room, release_idle};
+        use super::{Arc, FeatureSlot, release_idle};
         let in_flight = Arc::new(());
         let slot = Mutex::new(FeatureSlot { feature: Some(in_flight.clone()), ..Default::default() });
         let backoff = Mutex::new(SrBackoff::Armed);
         let start = Instant::now();
         let rr = |dispatch, ms| {
             release_idle(&slot, |idle| {
-                idle.after_rr(dispatch, None, start + Duration::from_millis(ms), &backoff, || keep_sr_room(7 << 30, 5 << 30))
+                idle.after_rr(dispatch, None, start + Duration::from_millis(ms), &backoff, || sr_memory(7 << 30, 5 << 30, 0))
             })
         };
         assert!(!rr(1, 0));
@@ -2870,18 +3018,6 @@ mod tests {
         assert!(rr(9, 7000));
         assert_eq!(Arc::strong_count(&in_flight), 1);
         assert!(!rr(10, 7016));
-    }
-
-    #[test]
-    fn unused_sr_goes_on_small_budgets_even_with_room() {
-        // #3238: an 8 GB card's ~7 GiB budget never keeps an idle SR, even with
-        // 2 GiB spare; a 10 GiB+ budget keeps it while 1 GiB is spare.
-        use super::keep_sr_room;
-        let gb = 1u64 << 30;
-        assert!(!keep_sr_room(7 * gb, 5 * gb));
-        assert!(!keep_sr_room(10 * gb - 1, 0));
-        assert!(keep_sr_room(10 * gb, 9 * gb));
-        assert!(!keep_sr_room(10 * gb, 9 * gb + 1));
     }
 
     #[test]
@@ -2902,33 +3038,138 @@ mod tests {
             let now = start + Duration::from_millis(dispatch * 100);
             assert!(!idle.after_rr(dispatch + 1, None, now, &backoff, || {
                 queries += 1;
-                keep_sr_room(budget, used)
+                sr_memory(budget, used, 0)
             }));
         }
         assert_eq!(queries, 1);
         assert!(idle.after_rr(62, None, start + Duration::from_millis(6100), &backoff, || {
-            keep_sr_room(budget, budget - gb + 1)
+            sr_memory(budget, budget - gb + 1, 0)
         }));
     }
 
+    /// Four clean RR dispatches, with the release decision at `now` + 3 s.
+    fn sr_run(now: Instant, backoff: &Mutex<SrBackoff>, memory: SrMemory) -> bool {
+        let mut idle = SrIdle::default();
+        (1..=4).any(|n| idle.after_rr(n, None, now + Duration::from_secs(n - 1), backoff, || memory))
+    }
+
     #[test]
-    fn quick_sr_recreation_disables_auto_release_across_contexts_for_the_session() {
+    fn quick_sr_recreation_holds_sr_for_a_while_not_the_session() {
         let start = Instant::now();
-        for (delay_ms, release_again) in [(14_999, false), (15_000, true)] {
+        let tight = sr_memory(11 << 30, (10 << 30) + 1, 0);
+        for (delay_ms, held) in [(14_999, true), (15_000, false)] {
             let mut backoff = Mutex::new(SrBackoff::Armed);
-            let run = |now: Instant, backoff: &Mutex<SrBackoff>| {
-                let mut idle = SrIdle::default();
-                (1..=4).any(|n| idle.after_rr(n, None, now + Duration::from_secs(n - 1), backoff, || false))
-            };
-            assert!(run(start, &backoff));
-            let released = start + Duration::from_secs(3);
-            backoff.get_mut().unwrap().created(released + Duration::from_millis(delay_ms));
-            assert_eq!(run(released + Duration::from_secs(30), &backoff), release_again);
-            if !release_again {
-                backoff.get_mut().unwrap().created(released + Duration::from_secs(60));
-                assert!(!run(released + Duration::from_secs(120), &backoff));
-            }
+            assert!(sr_run(start, &backoff, tight));
+            let made = start + Duration::from_secs(3) + Duration::from_millis(delay_ms);
+            backoff.get_mut().unwrap().created(made);
+            assert_eq!(sr_run(made + Duration::from_secs(10), &backoff, tight), !held);
         }
+        // Each quick return doubles the hold up to ten minutes, and SR is
+        // released once a hold has passed with the card short of room.
+        let mut backoff = Mutex::new(SrBackoff::Armed);
+        let mut now = start;
+        assert!(sr_run(now, &backoff, tight));
+        for hold in [60, 120, 240, 480, 600, 600] {
+            let made = now + Duration::from_secs(4);
+            backoff.get_mut().unwrap().created(made);
+            assert!(!sr_run(made + Duration::from_secs(hold - 4), &backoff, tight), "hold {hold} s ended early");
+            now = made + Duration::from_secs(hold);
+            assert!(sr_run(now, &backoff, tight), "hold {hold} s never ended");
+        }
+        // With room, a passed hold still keeps SR.
+        let made = now + Duration::from_secs(4);
+        backoff.get_mut().unwrap().created(made);
+        assert!(!sr_run(made + Duration::from_secs(700), &backoff, sr_memory(11 << 30, 9 << 30, 0)));
+        assert!(sr_run(made + Duration::from_secs(710), &backoff, tight));
+    }
+
+    #[test]
+    fn sr_pressure_breaks_a_hold_only_after_the_recreation_window() {
+        let released = Instant::now();
+        // #4575: real fallback 10.64 s after releasing SR during RR.
+        let made = released + Duration::from_millis(10_640);
+        let budget = 15 << 30;
+        let target = sr_memory(budget, 0, 0).valid().unwrap().target();
+        for memory in [
+            sr_memory(budget, target + 1, 2),
+            sr_memory(budget, target + 1, 0),
+            sr_memory(budget, target + 1, 4),
+            sr_memory(40 << 30, 39 << 30, 4), // Over target with a full GiB free.
+            sr_memory(budget, (14 << 30) + 1, 4), // Below target, but less than 1 GiB free.
+            SrMemory { figures: None, pressure: 4 },
+            sr_memory(0, 0, 4),
+        ] {
+            let mut backoff = Mutex::new(SrBackoff::Released { at: released, hold: SR_HOLD_MOST });
+            backoff.get_mut().unwrap().created(made);
+            let earliest = made + SrBackoff::RECREATE_WINDOW;
+            let held = backoff.get_mut().unwrap();
+            assert!(matches!(held, SrBackoff::Held { hold: SR_HOLD_MOST, .. }));
+            assert_eq!(held.next_hold(earliest - Duration::from_millis(1), memory), None);
+            assert_eq!(held.next_hold(earliest, sr_memory(budget, target, 2)), None);
+            assert!(sr_run(made + Duration::from_secs(12), &backoff, memory));
+            let state = backoff.get_mut().unwrap();
+            assert!(matches!(state, SrBackoff::Released { hold: super::SR_HOLD_LEAST, .. }));
+            state.created(earliest + Duration::from_secs(1));
+            assert!(matches!(state, SrBackoff::Held { hold: super::SR_HOLD_LEAST, .. }));
+        }
+    }
+
+    #[test]
+    fn sr_pool_pressure_respects_card_headroom_and_the_normal_hold() {
+        let since = Instant::now();
+        let held = SrBackoff::Held { since, hold: SR_HOLD_MOST };
+        let roomy = sr_memory(15 << 30, 10 << 30, 4);
+        assert_eq!(SrBackoff::Armed.next_hold(since, roomy), None);
+        assert_eq!(held.next_hold(since + SR_HOLD_MOST, roomy), None);
+
+        // Level 3 below target cannot shorten a hold even with little room.
+        let tight = sr_memory(15 << 30, (14 << 30) + 1, 3);
+        assert_eq!(held.next_hold(since + SrBackoff::RECREATE_WINDOW, tight), None);
+        assert_eq!(held.next_hold(since + SR_HOLD_MOST, tight), Some(SR_HOLD_MOST));
+    }
+
+    #[test]
+    fn sr_pressure_resets_the_next_hold_outside_a_quick_recreation() {
+        let now = Instant::now();
+        let tight = sr_memory(15 << 30, (14 << 30) + 1, 4);
+        let released = SrBackoff::Released { at: now, hold: SR_HOLD_MOST };
+        for state in [SrBackoff::Armed, released] {
+            assert_eq!(state.next_hold(now, tight), Some(super::SR_HOLD_LEAST));
+        }
+    }
+
+    #[test]
+    fn sr_samples_during_a_hold_and_defers_eviction_without_a_budget() {
+        let start = Instant::now();
+        let backoff = Mutex::new(SrBackoff::Held { since: start, hold: SR_HOLD_MOST });
+        let mut idle = SrIdle::default();
+        let mut queries = 0;
+        for n in 0..=7 {
+            assert!(!idle.after_rr(n + 1, None, start + Duration::from_secs(n), &backoff, || {
+                queries += 1;
+                sr_memory(15 << 30, 10 << 30, 0)
+            }));
+        }
+        assert_eq!(queries, 2);
+        let expired = start + SR_HOLD_MOST;
+        assert!(!sr_run(expired, &backoff, SrMemory { figures: None, pressure: 0 }));
+        assert!(!sr_run(expired + Duration::from_secs(4), &backoff, sr_memory(0, 1, 2)));
+        assert!(sr_run(expired + Duration::from_secs(8), &backoff, sr_memory(11 << 30, (10 << 30) + 1, 0)));
+    }
+
+    #[test]
+    fn sr_prewarm_requires_calm_streaming_and_usage_within_target() {
+        let now = Instant::now();
+        let backoff = Mutex::new(SrBackoff::Armed);
+        assert!(!super::should_prewarm_sr(SrMemory { figures: None, pressure: 0 }, now, &backoff));
+        assert!(!super::should_prewarm_sr(sr_memory(0, 0, 0), now, &backoff));
+        for level in 1..=4 {
+            assert!(!super::should_prewarm_sr(sr_memory(15 << 30, 10 << 30, level), now, &backoff));
+        }
+        // On a large budget the target margin can exceed the 2 GiB prewarm threshold.
+        let budget = 96 << 30;
+        assert!(super::should_prewarm_sr(sr_memory(budget, 93 << 30, 0), now, &backoff));
+        assert!(!super::should_prewarm_sr(sr_memory(budget, 94 << 30, 0), now, &backoff));
     }
 
     #[test]
@@ -2940,17 +3181,19 @@ mod tests {
         // 12 GiB card, 11 GiB budget. RR stays active and room runs low.
         for n in 1..=4 {
             let now = start + Duration::from_secs(n - 1);
-            let released = idle.after_rr(n, None, now, &backoff, || super::keep_sr_room(11 * gb, 10 * gb + 1));
+            let released = idle.after_rr(n, None, now, &backoff, || {
+                sr_memory(11 * gb, 10 * gb + 1, 0)
+            });
             assert_eq!(released, n == 4);
         }
         let released = start + Duration::from_secs(3);
         // Replacing the RR context briefly restores 2 GiB of headroom.
         // No frame has actually needed SR since the release.
         let reset = released + Duration::from_secs(1);
-        if super::should_prewarm_sr(11 * gb, 9 * gb, reset, &backoff) {
+        if super::should_prewarm_sr(sr_memory(11 * gb, 9 * gb, 0), reset, &backoff) {
             backoff.get_mut().unwrap().created(reset);
         }
-        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Released(_)));
+        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Released { .. }));
     }
 
     #[test]
@@ -2958,24 +3201,25 @@ mod tests {
         let start = Instant::now();
         let gb = 1u64 << 30;
         let allowed = |state, ms, used| {
-            super::should_prewarm_sr(11 * gb, used, start + Duration::from_millis(ms), &Mutex::new(state))
+            super::should_prewarm_sr(sr_memory(11 * gb, used, 0), start + Duration::from_millis(ms), &Mutex::new(state))
         };
         assert!(allowed(SrBackoff::Armed, 0, 9 * gb));
-        assert!(allowed(SrBackoff::Disabled, 0, 9 * gb));
-        assert!(!allowed(SrBackoff::Released(start), 14_999, 9 * gb));
-        assert!(allowed(SrBackoff::Released(start), 15_000, 9 * gb));
-        assert!(!allowed(SrBackoff::Released(start), 15_000, 9 * gb + 1));
+        assert!(allowed(SrBackoff::Held { since: start, hold: super::SR_HOLD_LEAST }, 0, 9 * gb));
+        assert!(!allowed(SrBackoff::Released { at: start, hold: super::SR_HOLD_LEAST }, 14_999, 9 * gb));
+        assert!(allowed(SrBackoff::Released { at: start, hold: super::SR_HOLD_LEAST }, 15_000, 9 * gb));
+        assert!(!allowed(SrBackoff::Released { at: start, hold: super::SR_HOLD_LEAST }, 15_000, 9 * gb + 1));
     }
 
     #[test]
-    fn real_sr_fallback_still_disarms_auto_release_and_respects_explicit_keep() {
+    fn real_sr_fallback_still_holds_sr_and_respects_explicit_keep() {
         let released = Instant::now();
-        let mut backoff = Mutex::new(SrBackoff::Released(released));
+        let mut backoff = Mutex::new(SrBackoff::Released { at: released, hold: super::SR_HOLD_LEAST });
         let now = released + Duration::from_millis(14_999);
-        assert!(!super::should_prewarm_sr(11 << 30, 9 << 30, now, &backoff));
-        // A successful real SR request still reports creation directly.
+        assert!(!super::should_prewarm_sr(sr_memory(11 << 30, 9 << 30, 0), now, &backoff));
+        // A successful real SR request still reports creation directly: a
+        // quick return holds SR (for a while, not the session).
         backoff.get_mut().unwrap().created(now);
-        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Disabled));
+        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Held { hold: super::SR_HOLD_LEAST, .. }));
         for keep in [true, false] {
             assert_eq!(SrIdle::default().after_rr(1, Some(keep), now, &backoff, || unreachable!()), !keep);
         }
@@ -2983,7 +3227,7 @@ mod tests {
 
     #[test]
     fn sr_explicit_overrides_bypass_the_budget_and_grace_period() {
-        let backoff = Mutex::new(SrBackoff::Disabled);
+        let backoff = Mutex::new(SrBackoff::Held { since: Instant::now(), hold: SR_HOLD_MOST });
         for (value, keep) in [
             ("1", true), (" true ", true), ("ON", true), ("Yes", true),
             ("0", false), ("False", false), ("off", false), (" no ", false),
@@ -3035,77 +3279,34 @@ mod tests {
     }
 
     #[test]
-    fn default_sr_preset_is_m_with_k_fallback_and_explicit_choices_stand() {
-        use super::{PRESET_K, PRESET_M, parse_preset, preset_name, sr_presets};
-        assert_eq!(PRESET_M, 13);
-        assert_eq!(preset_name(PRESET_M), "M");
-        assert_eq!(parse_preset(None), None);
-        assert_eq!(parse_preset(Some(" m ")), Some(13));
-        assert_eq!(parse_preset(Some("k")), Some(11));
-        assert_eq!(parse_preset(Some("11")), Some(11));
-        assert_eq!(parse_preset(Some("??")), None);
-        // Unset: M, then K for a runtime without M. Explicit: only what was asked.
-        assert_eq!(sr_presets(PRESET_M, false), vec![PRESET_M, PRESET_K]);
-        assert_eq!(sr_presets(PRESET_M, true), vec![PRESET_M]);
-        assert_eq!(sr_presets(PRESET_K, true), vec![PRESET_K]);
-        assert_eq!(sr_presets(6, false), vec![6]);
+    fn the_default_preset_follows_the_mode_and_the_card() {
+        let name = |asked: Option<&str>, without_fp8, scale| {
+            super::preset_name(super::sr_preset(super::asked_preset(asked), without_fp8, perf_quality(scale)))
+        };
+        for (scale, newer) in [(1.0, "K"), (2.0 / 3.0, "K"), (0.58, "K"), (0.5, "M"), (1.0 / 3.0, "L")] {
+            assert_eq!(name(None, false, scale), newer, "{scale}");
+            assert_eq!(name(None, true, scale), "K", "{scale} without FP8");
+            // One asked for holds in every mode and on every card.
+            for (asked, preset) in [("M", "M"), (" l ", "L"), ("5", "E")] {
+                assert_eq!((name(Some(asked), false, scale), name(Some(asked), true, scale)), (preset.into(), preset.into()));
+            }
+            assert_eq!(name(Some("default"), false, scale), newer, "not a preset: as if unset");
+        }
     }
 
     #[test]
-    fn rr_preset_hints_select_e_on_balanced_and_above_and_honor_explicit_override() {
-        use super::{RR_PRESET_E, RR_PRESET_F, perf_quality, performance_mode, rr_preset_hints, rr_render_preset};
-        assert_eq!(
-            rr_preset_hints(0),
-            [
-                (c"RayReconstruction.Hint.Render.Preset.DLAA", 5),
-                (c"RayReconstruction.Hint.Render.Preset.UltraQuality", 5),
-                (c"RayReconstruction.Hint.Render.Preset.Quality", 5),
-                (c"RayReconstruction.Hint.Render.Preset.Balanced", 5),
-                (c"RayReconstruction.Hint.Render.Preset.Performance", 6),
-                (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", 6),
-            ]
-        );
-        for explicit in [4u32, 5, 6] {
-            assert!(rr_preset_hints(explicit).iter().all(|&(_, v)| v == explicit));
-        }
-        // The preset a made feature runs, by the mode NGX is told.
-        for (ratio, expected) in [(1.0, RR_PRESET_E), (0.667, RR_PRESET_E), (0.58, RR_PRESET_E), (0.5, RR_PRESET_F), (0.333, RR_PRESET_F)] {
-            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio))), expected, "{ratio}");
-        }
-        assert_eq!(rr_render_preset(6, false), 6);
-    }
-
-    #[test]
-    fn non_finite_dispatch_inputs_are_sanitized_before_evaluation() {
-        use super::{Sanitized, sanitize_inputs};
-        let sound = sanitize_inputs([0.25, -0.5], [2.0, -3.0], 8.3, 0.7);
-        assert_eq!(sound, Sanitized { jitter: [0.25, -0.5], scale: [2.0, -3.0], frame_ms: 8.3, pre_exposure: 0.7 });
-        let bad = sanitize_inputs([f32::NAN, f32::INFINITY], [f32::NAN, 0.0], f32::NAN, f32::NAN);
-        assert_eq!(bad, Sanitized { jitter: [0.0, 0.0], scale: [1.0, 1.0], frame_ms: 16.667, pre_exposure: 1.0 });
-        let worse = sanitize_inputs([f32::NEG_INFINITY, 0.0], [f32::INFINITY, f32::NEG_INFINITY], -1.0, 0.0);
-        assert_eq!(worse, Sanitized { jitter: [0.0, 0.0], scale: [1.0, 1.0], frame_ms: 16.667, pre_exposure: 1.0 });
-        assert_eq!(sanitize_inputs([0.0; 2], [1.0; 2], 0.0, -2.0).frame_ms, 0.0, "a 0 ms step is sound");
-        assert_eq!(sanitize_inputs([0.0; 2], [1.0; 2], 0.0, f32::INFINITY).pre_exposure, 1.0);
-    }
-
-    #[test]
-    fn native_render_sizes_cap_the_long_side_at_4096() {
-        use super::{DLSS, FSR, lit_scale, scaled_size};
-        let rendered = |w: i32, h: i32, scale: f32, backend: u32| scaled_size(w, h, lit_scale(w, h, scale), backend);
-        for (width, height, expected) in [
-            (5120, 1440, (4096, 1152)),
-            (5120, 2160, (4096, 1728)),
-            (1440, 5120, (1152, 4096)),
-            (5120, 5120, (4096, 4096)),
-            (4096, 1440, (4096, 1440)),
-        ] {
-            let got = rendered(width, height, 1.0, FSR);
-            assert_eq!(got, expected, "{width}x{height}");
-            assert!(rendered(width, height, 1.0, DLSS).0 <= 4096 && rendered(width, height, 1.0, DLSS).1 <= 4096);
-        }
-        assert_eq!(rendered(7680, 2160, 2.0 / 3.0, FSR), (4096, 1152));
-        // Below the cap nothing changes.
-        assert_eq!(lit_scale(3840, 2160, 1.0), 1.0);
-        assert_eq!(lit_scale(3840, 2160, 0.667), 0.667);
+    fn rr_miss_hold_only_takes_short_misses_while_sr_is_released() {
+        let last = super::RrPicture { dispatch: 100, last_rr_present: 200, output: 1 };
+        assert!(last.can_hold(8, 101, 201, 1, true, false));
+        assert!(last.can_hold(8, 102, 202, 1, true, false));
+        assert!(!last.can_hold(8, 103, 203, 1, true, false));
+        // The next dispatch after 210 black/2D presents is still only one dispatch later.
+        assert!(!last.can_hold(60, 101, 410, 1, true, false));
+        assert!(!last.can_hold(8, 109, 201, 1, true, false));
+        assert!(!last.can_hold(8, 101, 201, 2, true, false));
+        assert!(!last.can_hold(8, 101, 201, 1, true, true));
+        assert!(!last.can_hold(0, 101, 201, 1, true, false));
+        assert!(!last.can_hold(8, 101, 201, 1, false, false));
+        assert!(!last.can_hold(8, 101, 199, 1, true, false));
     }
 }

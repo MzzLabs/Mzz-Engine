@@ -1,4 +1,3 @@
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 //! HDR10 presentation (`LARP_HDR=1` or `hdr = on` in `settings.ini`): queries
 //! the host display's HDR luminance via `IDXGIOutput6::GetDesc1` for
 //! `XDisplayTryEnableHdrMode` and configures the swap chain color space
@@ -40,33 +39,6 @@ pub fn hdr_enabled() -> bool {
         }
         HDR_ASKED.load(Ordering::Acquire) == 2
     })
-}
-
-/// Keep both vignette masks available for live edits. Call once during
-/// shader replacement startup, before translation or opening the shader cache.
-pub fn publish_hdr_join() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let (join, vignette_hook) = crate::tonemap::join_settings();
-        if join || vignette_hook {
-            crate::shader_cache::ask_vignette(true);
-        }
-        // Coordinator: call larp_shader::emit::hdr_join::set(join, vignette_hook) here once the translator is public.
-    });
-}
-
-/// The host side of the RenoDX HDR join (`LARP_RENODX=1`; default off), the same strict
-/// gate as larp-shader's `hdr_join::renodx_enabled`: whether `crate::pipeline::host` looks
-/// for the layer's constants (`b13 space50`) in a pipeline's DXIL and gives it their root
-/// CBV, which `crate::draw` fills. Off, no DXIL is read and every root signature, PSO and
-/// bind is as without RenoDX.
-pub(crate) fn renodx_host() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| renodx_asked(std::env::var("LARP_RENODX").ok().as_deref()))
-}
-
-fn renodx_asked(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
 }
 
 fn asked_on(value: &str) -> bool {
@@ -207,39 +179,9 @@ fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
     }
 }
 
-// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
-// Zero bits restore the launch value. Auto explicitly bypasses LARP_HDR_PEAK_NITS.
-const PEAK_AUTO: u32 = u32::MAX;
-static PEAK_SET: AtomicU32 = AtomicU32::new(0);
-
-fn peak_nits(nits: f32) -> Option<f32> {
-    (nits.is_finite() && nits > 0.0).then(|| nits.clamp(100.0, 10_000.0))
-}
-
-/// Set the ceiling in nits for both the tone mapper and HDR display queries.
-/// Some(0) follows the display (including LARP_HDR_MAX_NITS), None restores launch.
-pub fn set_peak_nits(nits: Option<f32>) {
-    let bits = match nits {
-        Some(0.0) => PEAK_AUTO,
-        Some(value) => peak_nits(value).map_or(0, f32::to_bits),
-        None => 0,
-    };
-    PEAK_SET.store(bits, Ordering::Relaxed);
-}
-
-pub(crate) fn peak_override() -> Option<f32> {
-    static LAUNCH: OnceLock<Option<f32>> = OnceLock::new();
-    match PEAK_SET.load(Ordering::Relaxed) {
-        PEAK_AUTO => None,
-        0 => *LAUNCH.get_or_init(|| {
-            peak_nits(std::env::var("LARP_HDR_PEAK_NITS").ok()?.trim().parse().ok()?)
-        }),
-        bits => Some(f32::from_bits(bits)),
-    }
-}
-
-/// Cache the expensive DXGI query, never a menu preview.
-pub(crate) fn display_baseline() -> Option<[f32; 3]> {
+/// Host display HDR luminance `[min, max, max_full_frame]` in nits when
+/// HDR10 is opted in and the Windows display is in HDR mode.
+pub fn display_info() -> Option<[f32; 3]> {
     static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     *INFO.get_or_init(|| {
         if !hdr_enabled() {
@@ -267,38 +209,28 @@ pub(crate) fn display_baseline() -> Option<[f32; 3]> {
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|n| n.is_finite() && *n > 0.0)
             .map(|n| n.clamp(200.0, 10_000.0));
         let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
             d.MinLuminance
         } else {
             0.001
         };
-        let max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
+        let mut max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
             d.MaxLuminance
         } else {
             1000.0
         };
-        let max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
+        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
             d.MaxFullFrameLuminance
         } else {
             max
         };
-        // Preserve the raw full-frame limit so raising the peak after a low
-        // launch ceiling can recover the display's original capability.
-        Some([min, override_max.unwrap_or(max), max_full])
+        if let Some(m) = override_max {
+            max = m;
+            max_full = max_full.min(m);
+        }
+        Some([min, max, max_full])
     })
-}
-
-/// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// HDR10 is opted in and the Windows display is in HDR mode.
-pub fn display_info() -> Option<[f32; 3]> {
-    Some(with_peak(display_baseline()?, peak_override()))
-}
-
-fn with_peak([min, max, full]: [f32; 3], peak: Option<f32>) -> [f32; 3] {
-    let peak = peak.unwrap_or(max);
-    [min, peak, full.min(peak)]
 }
 
 /// Configures the swap chain color space for HDR10 when HDR10 is active
@@ -341,19 +273,6 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hdr_peak_changes_bound_full_frame_metadata_without_losing_the_display_limit() {
-        let display = [0.001, 600.0, 400.0];
-        assert_eq!(with_peak(display, None), display);
-        let low = with_peak(display, Some(200.0));
-        assert_eq!(low, [0.001, 200.0, 200.0]);
-        assert_eq!(metadata(low).MaxFrameAverageLightLevel, 200);
-        assert_eq!(with_peak(display, Some(1200.0)), [0.001, 1200.0, 400.0]);
-        for n in [0.0, -1.0, f32::INFINITY, f32::NAN] {
-            assert_eq!(peak_nits(n), None);
-        }
-    }
 
     #[test]
     fn pq_ends_and_order() {
@@ -400,20 +319,6 @@ mod tests {
         }
         for v in ["", "0", " 0 ", "off", "false"] {
             assert!(!asked_on(v), "{v:?} does not");
-        }
-    }
-
-    #[test]
-    fn renodx_host_is_strictly_opt_in() {
-        // Matches larp-shader's `hdr_join::renodx_enabled`: only `1` turns it on.
-        for v in [None, Some(""), Some("0"), Some("on"), Some("true"), Some("yes"), Some("2")] {
-            assert!(!renodx_asked(v), "{v:?} leaves RenoDX off");
-        }
-        for v in ["1", " 1", "1 "] {
-            assert!(renodx_asked(Some(v)), "{v:?} turns it on");
-        }
-        if std::env::var_os("LARP_RENODX").is_none() {
-            assert!(!renodx_host(), "unset: the host binds nothing for RenoDX");
         }
     }
 

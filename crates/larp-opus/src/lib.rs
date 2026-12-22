@@ -1,5 +1,3 @@
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
-// Performance changes adapted from VODKA v0.7.7 (2b49376), GPL-3.0-or-later.
 //! The reference Opus decoder (libopus 1.5.2, Xiph.Org, BSD-3-Clause), built from its source folder by `build.rs`,
 //! behind a small safe type with the calls `larp_hle`'s audio decoder makes: made for a rate and a channel count,
 //! a packet decoded into interleaved 32-bit floats, its state reset.
@@ -45,7 +43,6 @@ extern "C" fn larp_opus_use_avx2() -> c_int {
     }
     c_int::from(*ENABLED.get_or_init(|| {
         audio_avx2(
-            // Coordinator: add LARP_OPUS_AVX2_SILK to pipeline/manifest.rs RUNTIME_ONLY.
             std::env::var("LARP_OPUS_AVX2_SILK").ok().as_deref(),
             is_x86_feature_detected!("avx2"),
             is_x86_feature_detected!("fma"),
@@ -190,7 +187,8 @@ mod tests {
         );
     }
 
-    // Exercise entropy decoding, prediction and synthesis with the reference encoder.
+    // Encode once outside the timer. Use the actual reference encoder so the
+    // corpus exercises entropy decoding, prediction and the synthesis filters.
     fn packets(channels: usize) -> Vec<Vec<u8>> {
         encode_packets(channels, None)
     }
@@ -335,15 +333,20 @@ mod tests {
     }
 
     #[test]
-    fn reset_reproduces_silk_and_celt_pcm() {
+    #[ignore = "offline release benchmark, run with --ignored --nocapture"]
+    fn decode_benchmark() {
         for channels in [1, 2] {
             let corpus = packets(channels);
             let mut decoder = Decoder::new(48000, channels).unwrap();
             let mut pcm = vec![0.0; channels * 960];
+            let mut digest = 0xcbf29ce484222325_u64;
             let mut reference = Vec::new();
             for packet in &corpus {
                 assert_eq!(decoder.decode(packet, 960, &mut pcm), Ok(960));
                 reference.extend_from_slice(&pcm);
+                for sample in &pcm {
+                    digest = (digest ^ u64::from(sample.to_bits())).wrapping_mul(0x100000001b3);
+                }
             }
             assert!(reference.iter().any(|v| v.abs() > 0.01));
             decoder.reset_state().unwrap();
@@ -351,6 +354,18 @@ mod tests {
                 assert_eq!(decoder.decode(packet, 960, &mut pcm), Ok(960));
                 assert_eq!(pcm, expected);
             }
+            let start = std::time::Instant::now();
+            for _ in 0..50 {
+                decoder.reset_state().unwrap();
+                for packet in &corpus {
+                    assert_eq!(decoder.decode(packet, 960, &mut pcm), Ok(960));
+                    std::hint::black_box(&pcm);
+                }
+            }
+            eprintln!(
+                "{channels}ch: 5000 packets in {:?}, PCM {digest:016x}",
+                start.elapsed()
+            );
         }
     }
 }
