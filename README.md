@@ -2,7 +2,7 @@
 
 **Fork indépendant de [VODKA v0.9.0](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0) pour Windows x64, maintenu par MzzLabs.** Base [e71f45a](https://github.com/skuza-oss/vodka/commit/e71f45ab581e2a6e4562e3dd4413ee72a29add5b), licence [GPL-3.0-or-later](LICENSE).
 
-Nous travaillons sur un problème de conduite en ville. La caméra tourne, la voiture avance, mais la chaussée reste floue avant que les marquages et le relief apparaissent d’un coup. Une autre anomalie survient quand le monde cesse brièvement d’avancer. Les deux peuvent coïncider. Nous les mesurons séparément.
+**Ce que Mzz apporte à VODKA.** Quand tu roules vite en ville, le jeu doit parfois attendre que des données soient chargées. Lite 1 peut donner la priorité à certaines lectures que le jeu attend déjà et réduire temporairement le travail que le processeur prépare à l’avance. Si la carte graphique a assez de mémoire libre, le moteur peut aussi garder davantage de textures pour les réutiliser quand tu fais demi-tour. Le but est de voir les routes se détailler plus tôt et de limiter les saccades sans baisser la qualité graphique. Nos compteurs mesurent combien de temps les lectures attendent avant de commencer et combien de textures sont réutilisées.
 
 [Voir les 17 fichiers modifiés par Mzz](https://github.com/MzzLabs/Mzz-Engine/compare/cbef6b02dff3a589afb0fdd5fae0fe517b199168...5820335c515f7cdc3f86886b9063e676ced02d18) · [Guide de mesure](docs/MZZ-STREAMING.md) · [Documentation VODKA](README.vodka.md) · [Crédits et provenance](ATTRIBUTION.md)
 
