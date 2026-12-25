@@ -1,6 +1,12 @@
-# Mzz Engine · Vodka 0.9.0 Lite 1
+# Mzz Engine — Mzz Vice 1.1 et historique Lite 1
 
-**Fork indépendant de [VODKA v0.9.0](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0) pour Windows x64, maintenu par MzzLabs.** Base [e71f45a](https://github.com/skuza-oss/vodka/commit/e71f45ab581e2a6e4562e3dd4413ee72a29add5b), licence [GPL-3.0-or-later](LICENSE).
+> **Version courante documentée : Mzz Vice 1.1.** Un snapshot à arbre identique des sources du candidat `7c2b5f7` et sa documentation sont disponibles sur la branche [`publish/vice-1.1-documentation`](https://github.com/MzzLabs/Mzz-Engine/tree/publish/vice-1.1-documentation). Projet expérimental d’optimisation pour RTX 3060 et CPU 6 cœurs/12 threads, avec la Ryzen 5 5500 comme référence. Build Release et contrôles hors jeu vérifiés ; validation en jeu en cours. Aucune release 1.1 n’est publiée.
+>
+> [README Vice 1.1](https://github.com/MzzLabs/Mzz-Engine/blob/publish/vice-1.1-documentation/README.md) · [Fonctionnalités et validation](https://github.com/MzzLabs/Mzz-Engine/blob/publish/vice-1.1-documentation/docs/MZZ-VICE-1.1.md) · [Crédits](https://github.com/MzzLabs/Mzz-Engine/blob/publish/vice-1.1-documentation/ATTRIBUTION.md)
+>
+> **Les sections ci-dessous décrivent Lite 1 sur VODKA 0.9.0 et sont conservées pour l’historique. Elles ne décrivent pas Vice 1.1.**
+
+**Document historique : Lite 1 sur VODKA v0.9.0 pour Windows x64, maintenu par MzzLabs.** Base `e71f45a`, licence [GPL-3.0-or-later](LICENSE).
 
 **Ce que Mzz apporte à VODKA.** Quand tu roules vite en ville, le jeu doit parfois attendre que des données soient chargées. Lite 1 peut donner la priorité à certaines lectures que le jeu attend déjà et réduire temporairement le travail que le processeur prépare à l’avance. Si la carte graphique a assez de mémoire libre, le moteur peut aussi garder davantage de textures pour les réutiliser quand tu fais demi-tour. Le but est de voir les routes se détailler plus tôt et de limiter les saccades sans baisser la qualité graphique. Nos compteurs mesurent combien de temps les lectures attendent avant de commencer et combien de textures sont réutilisées.
 
