@@ -1,5 +1,13 @@
 # Changelog
 
+## Mzz Vice 1.1 — 2026-12-25
+
+- Porte les politiques Lite CPU/textures sur VODKA 0.9.2 avec sélection A/B `MZZ_LITE_POLICIES`.
+- Ajoute les compteurs `mzz_stream`, la séparation des attentes BCpack et le suivi des soumissions lentes et de la mémoire.
+- Préserve les tas de shaders NVIDIA supérieurs à 1 Gio et démarre les sessions Frame Generation à OFF lorsque le mode session Mzz est autorisé.
+- Ajoute les notifications de trophées après commit SARC/ASAV, la preview Ctrl+Maj+F8, les reçus bornés et l’overlay asynchrone.
+- Build Release et contrôles hors jeu vérifiés sur le commit `7c2b5f7`. Validation en jeu en cours ; aucune release n’est annoncée par cette entrée.
+
 ## 0.9.2 - Flat frame pacing, DualSense support, mod profiles and Vietnamese
 
 ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.
